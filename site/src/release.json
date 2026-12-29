@@ -1,0 +1,13 @@
+{
+  "version": "1.1.2",
+  "date": "2026-10-01",
+  "files": {
+    "exe": ["DevDeck_1.1.2_x64-setup.exe", 5030016],
+    "msi": ["DevDeck_1.1.2_x64_en-US.msi", 7151616],
+    "dmg": ["DevDeck_1.1.2_aarch64.dmg", 7875554],
+    "AppImage": ["DevDeck_1.1.2_amd64.AppImage", 86956536],
+    "deb": ["DevDeck_1.1.2_amd64.deb", 9252420],
+    "rpm": ["DevDeck-1.1.2-1.x86_64.rpm", 9253123],
+    "apk": ["DevDeck-Remote-v1.1.2.apk", 44710692]
+  }
+}

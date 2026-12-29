@@ -49,38 +49,27 @@ jobs:
         continue-on-error: true
         run: cargo clippy --lib -- -W clippy::all
 
-  worker:
-    name: Rendezvous worker
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-
-      # No install step: the tests deliberately run against a plain object
-      # rather than a Workers runtime, so they need nothing from npm.
-      - name: Run tests
-        working-directory: worker
-        run: node --test test/*.test.mjs
-
   frontend:
-    name: Frontend syntax
+    name: Screens and website
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       # These files are loaded straight into a webview with no build step, so a
       # syntax error ships as a blank window rather than a failed compile.
-      - name: Parse the desktop and mobile bundles
-        run: |
-          node --check src/renderer.js
-          node --check src/main.js
-          node --check mobile/src/app.js
-          node --check worker/src/index.js
+      - name: Parse the desktop and phone screens
+        run: for f in src/js/*.js mobile/src/*.js src-tauri/ui/sw.js; do node --check "$f" || exit 1; done
+
+      # Nothing to install: these run on Node alone.
+      - name: Test the screens
+        run: npm test
+
+      # The website in docs/ has to be the one site/ builds, and complete.
+      - name: Check the website
+        run: node site/build.mjs && node site/check.mjs && git diff --exit-code -- docs
 
   android:
     name: Android build
@@ -89,7 +78,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

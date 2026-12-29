@@ -1,6 +1,6 @@
 [package]
 name = "devdeck-remote"
-version = "1.0.0"
+version = "2.0.0"
 description = "Control the DevDeck running on your computer, from your phone."
 edition = "2021"
 
@@ -24,6 +24,7 @@ lto = true
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-# Deliberately bare. The phone talks to the PC and to the account service over
-# plain HTTP from the web layer, so there is nothing for Rust to do here.
+# Deliberately bare. The phone talks to the computer and to the account service
+# from the web layer. The one thing that layer cannot do is open the browser.
 tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"

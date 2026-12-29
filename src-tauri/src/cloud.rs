@@ -85,13 +85,18 @@ pub struct CloudSession {
     pub refresh_token: String,
     pub user_id: String,
     pub email: String,
+    /// Unix seconds after which `access_token` is refused.
+    pub expires_at: i64,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct Device {
-    pub name: String,
-    pub tunnel_url: Option<String>,
-    pub updated_at: Option<String>,
+/// Why a stored sign-in could not be used.
+#[derive(Debug)]
+pub enum RefreshError {
+    /// The service said no. The account really is signed out.
+    Refused(String),
+    /// The service could not be asked. Being offline used to count as signed
+    /// out, so starting DevDeck on a train forgot the account.
+    Unreachable(String),
 }
 
 /// Read the configured project, if this build has one.
@@ -114,6 +119,9 @@ pub fn config(db: &Db) -> Option<CloudConfig> {
     })
 }
 
+/// Use another project than the shipped one. There is no screen for it; it is
+/// set in the database by people who host their own.
+#[cfg(test)]
 pub fn set_config(db: &Db, url: &str, anon_key: &str) -> Result<(), String> {
     if !url.starts_with("https://") {
         return Err("The project URL must start with https://".into());
@@ -123,6 +131,7 @@ pub fn set_config(db: &Db, url: &str, anon_key: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 pub fn is_configured(db: &Db) -> bool {
     config(db).is_some()
 }
@@ -162,22 +171,30 @@ pub fn stored_refresh(db: &Db) -> Option<String> {
 ///
 /// Supabase rotates the refresh token on every use, so the one that comes back
 /// must replace the one that was sent or the next restart signs out again.
-pub fn refresh(cfg: &CloudConfig, refresh_token: &str) -> Result<CloudSession, String> {
+pub fn refresh(cfg: &CloudConfig, refresh_token: &str) -> Result<CloudSession, RefreshError> {
+    let unreachable = |e: String| RefreshError::Unreachable(format!("Could not reach the account service: {e}"));
     let mut res = agent()
-        .post(&format!(
-            "{}/auth/v1/token?grant_type=refresh_token",
-            cfg.url
-        ))
+        .post(&format!("{}/auth/v1/token?grant_type=refresh_token", cfg.url))
         .header("apikey", &cfg.anon_key)
         .header("Content-Type", "application/json")
         .send_json(serde_json::json!({ "refresh_token": refresh_token }))
-        .map_err(|e| format!("Could not reach the cloud service: {e}"))?;
+        .map_err(|e| unreachable(e.to_string()))?;
 
     let (status, text) = read_body(&mut res);
-    if !ok(status) {
-        return Err(friendly_error(status, &text));
+    if ok(status) {
+        let body = serde_json::from_str(&text).map_err(|e| unreachable(e.to_string()))?;
+        return parse_session(&body).map_err(RefreshError::Unreachable);
     }
-    parse_session(&serde_json::from_str(&text).map_err(|e| e.to_string())?)
+    if refused(status) {
+        Err(RefreshError::Refused(friendly_error(status, &text)))
+    } else {
+        Err(RefreshError::Unreachable(friendly_error(status, &text)))
+    }
+}
+
+/// Does this answer mean the token is no good, rather than "ask me later"?
+fn refused(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403)
 }
 
 fn agent() -> ureq::Agent {
@@ -225,7 +242,7 @@ pub fn friendly_error(status: u16, body: &str) -> String {
             "Incorrect email or password.".into()
         }
         // An expired or malformed token comes back as 403/bad_jwt, not 401.
-        (_, "bad_jwt") | (401, _) | (403, "bad_jwt") => {
+        (_, "bad_jwt") | (401, _) => {
             "That sign-in has expired. Sign in again.".into()
         }
         (400, "email_not_confirmed") | (_, "email_not_confirmed") => {
@@ -253,7 +270,7 @@ pub fn friendly_error(status: u16, body: &str) -> String {
         (429, _) if !msg.is_empty() => format!("Too many attempts. {msg}"),
         (429, _) => "Too many attempts. Wait a few minutes and try again.".into(),
         _ if !msg.is_empty() => msg.to_string(),
-        _ => format!("The cloud service returned an error ({status})."),
+        _ => format!("The account service returned an error ({status})."),
     }
 }
 
@@ -261,11 +278,13 @@ fn parse_session(body: &serde_json::Value) -> Result<CloudSession, String> {
     let access_token = body
         .get("access_token")
         .and_then(|v| v.as_str())
-        .ok_or("The cloud service did not return a session")?
+        .ok_or("The account service did not return a session")?
         .to_string();
     let user = body.get("user").ok_or("The cloud response had no user")?;
 
+    let lifetime = body.get("expires_in").and_then(|v| v.as_i64()).unwrap_or(3600);
     Ok(CloudSession {
+        expires_at: crate::runner::now() + lifetime,
         access_token,
         refresh_token: body
             .get("refresh_token")
@@ -300,7 +319,7 @@ pub fn sign_up(cfg: &CloudConfig, email: &str, password: &str) -> Result<String,
         .header("apikey", &cfg.anon_key)
         .header("Content-Type", "application/json")
         .send_json(serde_json::json!({ "email": email.trim(), "password": password }))
-        .map_err(|e| format!("Could not reach the cloud service: {e}"))?;
+        .map_err(|e| format!("Could not reach the account service: {e}"))?;
 
     let (status, body) = read_body(&mut res);
     if !ok(status) {
@@ -352,14 +371,14 @@ pub fn sign_in(cfg: &CloudConfig, email: &str, password: &str) -> Result<CloudSe
         .header("apikey", &cfg.anon_key)
         .header("Content-Type", "application/json")
         .send_json(serde_json::json!({ "email": email.trim(), "password": password }))
-        .map_err(|e| format!("Could not reach the cloud service: {e}"))?;
+        .map_err(|e| format!("Could not reach the account service: {e}"))?;
 
     let (status, text) = read_body(&mut res);
     if !ok(status) {
         return Err(friendly_error(status, &text));
     }
     let body: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| format!("Unexpected response from the cloud service: {e}"))?;
+        .map_err(|e| format!("Unexpected response from the account service: {e}"))?;
     parse_session(&body)
 }
 
@@ -374,19 +393,19 @@ pub fn verify_token(cfg: &CloudConfig, access_token: &str) -> Result<String, Str
         .header("apikey", &cfg.anon_key)
         .header("Authorization", &format!("Bearer {access_token}"))
         .call()
-        .map_err(|e| format!("Could not reach the cloud service: {e}"))?;
+        .map_err(|e| format!("Could not reach the account service: {e}"))?;
 
     let (status, text) = read_body(&mut res);
     if !ok(status) {
         return Err(friendly_error(status, &text));
     }
     let body: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| format!("Unexpected response from the cloud service: {e}"))?;
+        .map_err(|e| format!("Unexpected response from the account service: {e}"))?;
 
     body.get("id")
         .and_then(|v| v.as_str())
         .map(str::to_string)
-        .ok_or_else(|| "The cloud service did not identify the account".into())
+        .ok_or_else(|| "The account service did not identify the account".into())
 }
 
 /// Advertise this machine's current tunnel URL under the signed-in account.
@@ -409,36 +428,13 @@ pub fn upsert_device(
             "name": name,
             "tunnel_url": tunnel_url,
         }]))
-        .map_err(|e| format!("Could not reach the cloud service: {e}"))?;
+        .map_err(|e| format!("Could not reach the account service: {e}"))?;
 
     let (status, body) = read_body(&mut res);
     if !ok(status) {
         return Err(friendly_error(status, &body));
     }
     Ok(())
-}
-
-/// Every machine registered to the signed-in account.
-///
-/// Row Level Security restricts this to the caller's own rows in Postgres; the
-/// filter is not something this client is trusted to apply.
-pub fn list_devices(cfg: &CloudConfig, session_token: &str) -> Result<Vec<Device>, String> {
-    let mut res = agent()
-        .get(&format!(
-            "{}/rest/v1/devices?select=name,tunnel_url,updated_at&order=updated_at.desc",
-            cfg.url
-        ))
-        .header("apikey", &cfg.anon_key)
-        .header("Authorization", &format!("Bearer {session_token}"))
-        .call()
-        .map_err(|e| format!("Could not reach the cloud service: {e}"))?;
-
-    let (status, text) = read_body(&mut res);
-    if !ok(status) {
-        return Err(friendly_error(status, &text));
-    }
-    serde_json::from_str::<Vec<Device>>(&text)
-        .map_err(|e| format!("Unexpected response from the cloud service: {e}"))
 }
 
 /// Minimal percent-encoding for a URL used as a query value.
@@ -468,7 +464,7 @@ pub fn request_password_reset(cfg: &CloudConfig, email: &str) -> Result<String, 
         .header("apikey", &cfg.anon_key)
         .header("Content-Type", "application/json")
         .send_json(serde_json::json!({ "email": email.trim() }))
-        .map_err(|e| format!("Could not reach the cloud service: {e}"))?;
+        .map_err(|e| format!("Could not reach the account service: {e}"))?;
 
     let (status, body) = read_body(&mut res);
     // Rate limiting is worth surfacing; nothing else is.
@@ -597,7 +593,7 @@ mod tests {
         assert!(owner(&d).is_none());
     }
 
-#[test]
+    #[test]
     fn reports_what_signup_actually_did() {
         // Confirmation required: a user, no session.
         let pending = signup_outcome(
@@ -610,7 +606,7 @@ mod tests {
         assert!(immediate.contains("signed in"), "got: {immediate}");
     }
 
-#[test]
+    #[test]
     fn a_duplicate_signup_is_caught_even_though_it_looks_confirmed() {
         // The exact shape a live project returns for an address that exists:
         // an empty identities array alongside a confirmation timestamp.
@@ -637,7 +633,7 @@ mod tests {
         assert!(!msg.to_lowercase().contains("code"), "must not imply an OTP prompt: {msg}");
     }
 
-#[test]
+    #[test]
     fn encodes_the_redirect_url_safely() {
         let out = urlencode("https://a.test/x.html");
         assert!(!out.contains('/'), "slashes must be escaped: {out}");
@@ -645,13 +641,16 @@ mod tests {
     }
 
     #[test]
-    fn password_reset_never_reveals_whether_an_account_exists() {
-        // The message must read the same for a known and an unknown address.
-        let cfg = CloudConfig { url: "https://x.test".into(), anon_key: "k".into() };
-        let _ = cfg;
-        // The wording is what matters here, and it is fixed at the call site.
-        assert!("If that address has an account, a reset link is on its way."
-            .contains("If that address"));
+    fn being_offline_is_not_being_signed_out() {
+        for status in [400, 401, 403] {
+            assert!(refused(status), "{status} means the token is no good");
+        }
+        for status in [408, 429, 500, 502, 503] {
+            assert!(!refused(status), "{status} must not sign anyone out");
+        }
+        // Nothing listens on this port, which is what offline looks like.
+        let cfg = CloudConfig { url: "http://127.0.0.1:9".into(), anon_key: "k".into() };
+        assert!(matches!(refresh(&cfg, "token"), Err(RefreshError::Unreachable(_))));
     }
 
     #[test]
@@ -695,7 +694,7 @@ mod tests {
         assert!(friendly_error(400, r#"{"error_code":"email_not_confirmed"}"#).contains("confirm your email"));
     }
 
-#[test]
+    #[test]
     fn handles_the_error_shapes_the_live_service_actually_returns() {
         // Captured from a real Supabase project rather than guessed.
         assert_eq!(
@@ -728,6 +727,7 @@ mod tests {
         assert_eq!(s.user_id, "user-uuid-1");
         assert_eq!(s.email, "a@b.com");
         assert_eq!(s.access_token, "jwt-here");
+        assert!(s.expires_at > crate::runner::now(), "a session without an end is never refreshed");
     }
 
     #[test]

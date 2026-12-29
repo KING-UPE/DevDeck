@@ -1,2222 +1,1005 @@
+//! The desktop app: a window, a tray icon and the commands behind them.
+//!
+//! What DevDeck does is in [`engine`]. This file connects it to a screen, to
+//! the phone and to the account.
+
 mod auth;
+mod catalog;
 mod cloud;
 mod db;
+mod diagnose;
+mod engine;
 mod gateway;
-mod tunnel;
+mod git;
+mod health;
+mod keys;
 mod livereload;
+mod netports;
 mod ports;
 mod processes;
-mod rendezvous;
+mod runner;
+mod scan;
+mod system;
+mod tools;
+mod tunnel;
+mod website;
 
-use std::process::{Command, Stdio};
-use std::io::{BufRead, BufReader};
-use std::fs;
-use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
-use std::thread;
+use engine::{Engine, Notice};
+use gateway::Gateway;
+use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use tauri::{Emitter, AppHandle, State, Manager};
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
 
-trait CommandExtCrossPlatform {
-    fn apply_cross_platform_flags(&mut self) -> &mut Self;
+type Res<T> = Result<T, String>;
+
+/// Access from anywhere: what it is doing, for the screen.
+#[derive(Clone, serde::Serialize, Default)]
+struct Remote {
+    /// "off", "starting" or "on".
+    state: &'static str,
+    url: Option<String>,
+    error: Option<String>,
 }
 
-impl CommandExtCrossPlatform for std::process::Command {
-    fn apply_cross_platform_flags(&mut self) -> &mut Self {
-        #[cfg(target_os = "windows")]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            self.creation_flags(CREATE_NO_WINDOW);
-        }
-        self
-    }
-}
-
-
-#[derive(Serialize, Deserialize, Clone)]
-struct ProjectInfo {
-    path: String,
-    name: String,
-    project_type: String,
-    scripts: HashMap<String, String>,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-struct NodeProcess {
-    pid: u32,
-    command: String,
-    projectPath: String,
-    #[serde(rename = "type")]
-    process_type: String,
-}
-
-struct AppState {
-    active_processes: Arc<Mutex<HashMap<String, std::process::Child>>>,
-    /// Port each running dev server was seen binding to, keyed by process key.
-    /// Populated by scraping process output; see [`ports::detect_port`].
-    detected_ports: Arc<Mutex<HashMap<String, u16>>>,
-    /// The mobile gateway, once started. `None` until the user turns it on.
-    gateway: Arc<Mutex<Option<gateway::Gateway>>>,
-    /// Public tunnels, keyed by the local port each exposes.
-    tunnels: Arc<Mutex<tunnel::TunnelManager>>,
-    /// SQLite store: workspaces, projects, settings, account, sessions.
+struct App {
     db: Arc<Mutex<db::Db>>,
-    /// Recent output and restart details, readable by the gateway.
-    processes: processes::Registry,
-    /// The signed-in cloud session, if any. Tokens stay in memory
-    /// rather than on disk.
-    cloud_session: Arc<Mutex<Option<cloud::CloudSession>>>,
+    engine: Engine,
+    gateway: Mutex<Option<Arc<Gateway>>>,
+    /// Why the phone cannot connect, when starting the gateway failed.
+    gateway_error: Mutex<Option<String>>,
+    tunnels: tunnel::Tunnels,
+    account: Mutex<Option<cloud::CloudSession>>,
+    /// Held while a sign-in is renewed. The token is good for one use, so two
+    /// renewals at once would sign the computer out.
+    renewing: Mutex<()>,
+    remote: Mutex<Remote>,
+    openers: Mutex<Option<Vec<tools::Opener>>>,
+    /// The log the window is showing. Only that one is sent to it.
+    watching: Mutex<Option<String>>,
+    tray: Mutex<Vec<(String, String)>>,
+    leaving: AtomicBool,
 }
 
-fn update_tray_menu(app: &tauri::AppHandle) {
-    if let Some(tray) = app.tray_by_id("main") {
-        let state = app.state::<AppState>();
-        let processes = state.active_processes.lock().unwrap();
+static APP: OnceLock<App> = OnceLock::new();
+static HANDLE: OnceLock<AppHandle> = OnceLock::new();
 
-        let menu = tauri::menu::Menu::new(app).unwrap();
-        let show_i = tauri::menu::MenuItem::with_id(app, "show", "Show DevDeck", true, None::<&str>).unwrap();
-        let _ = menu.append(&show_i);
-        let _ = menu.append(&tauri::menu::PredefinedMenuItem::separator(app).unwrap());
+fn app() -> &'static App {
+    APP.get().expect("the app is set up before its window exists")
+}
 
-        let mut has_processes = false;
-        for (key, _) in processes.iter() {
-            has_processes = true;
-            let title = format!("Stop: {}", key);
-            let id = format!("stop_{}", key);
-            let item = tauri::menu::MenuItem::with_id(app, &id, &title, true, None::<&str>).unwrap();
-            let _ = menu.append(&item);
-        }
-
-        if !has_processes {
-            let empty_i = tauri::menu::MenuItem::with_id(app, "empty", "No running projects", false, None::<&str>).unwrap();
-            let _ = menu.append(&empty_i);
-        }
-
-        let _ = menu.append(&tauri::menu::PredefinedMenuItem::separator(app).unwrap());
-        let stop_all_i = tauri::menu::MenuItem::with_id(app, "stop_all", "Stop All Commands", true, None::<&str>).unwrap();
-        let _ = menu.append(&stop_all_i);
-        let quit_i = tauri::menu::MenuItem::with_id(app, "quit", "Quit", true, None::<&str>).unwrap();
-        let _ = menu.append(&quit_i);
-
-        let _ = tray.set_menu(Some(menu));
+fn emit(event: &str, payload: Value) {
+    if let Some(h) = HANDLE.get() {
+        let _ = h.emit(event, payload);
     }
 }
 
-// Helpers
-fn parse_projects(paths: Vec<PathBuf>) -> Vec<ProjectInfo> {
-    let mut project_map: HashMap<String, ProjectInfo> = HashMap::new();
-    
-    for dir in paths {
-        let dir_str = dir.to_string_lossy().to_string();
-        let name = dir.file_name().unwrap_or_default().to_string_lossy().to_string();
-        
-        let mut proj = project_map.remove(&dir_str).unwrap_or_else(|| {
-            ProjectInfo { path: dir_str.clone(), name: name.clone(), project_type: "Unknown".to_string(), scripts: HashMap::new() }
-        });
-        
-        let mut types = Vec::new();
-        
-        if let Ok(content) = fs::read_to_string(dir.join("package.json")) {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(n) = json.get("name").and_then(|n| n.as_str()) {
-                    proj.name = n.to_string();
-                }
-                if let Some(s) = json.get("scripts").and_then(|s| s.as_object()) {
-                    for (k, v) in s {
-                        if let Some(_v_str) = v.as_str() {
-                            proj.scripts.insert(k.clone(), format!("npm run {}", k));
-                        }
-                    }
-                }
-                if !proj.scripts.contains_key("install") {
-                    proj.scripts.insert("install".to_string(), "npm install".to_string());
-                }
-                types.push("Node.js");
-            }
-        }
-        
-        if dir.join("Cargo.toml").exists() {
-            proj.scripts.insert("cargo run".to_string(), "cargo run".to_string());
-            proj.scripts.insert("cargo build".to_string(), "cargo build".to_string());
-            proj.scripts.insert("cargo test".to_string(), "cargo test".to_string());
-            types.push("Rust");
-        }
-        
-        if dir.join("manage.py").exists() {
-            proj.scripts.insert("runserver".to_string(), "python manage.py runserver".to_string());
-            proj.scripts.insert("migrate".to_string(), "python manage.py migrate".to_string());
-            types.push("Django");
-        }
-        
-        if dir.join("go.mod").exists() {
-            proj.scripts.insert("go run".to_string(), "go run .".to_string());
-            proj.scripts.insert("go build".to_string(), "go build".to_string());
-            types.push("Go");
-        }
-        
-        if dir.join("main.py").exists() {
-            proj.scripts.insert("run main".to_string(), "python main.py".to_string());
-            types.push("Python");
-        } else if dir.join("app.py").exists() {
-            proj.scripts.insert("run app".to_string(), "python app.py".to_string());
-            types.push("Python");
-        }
-        
-        if dir.join("requirements.txt").exists() {
-            if !proj.scripts.contains_key("run main") && !proj.scripts.contains_key("run app") && !types.contains(&"Django") {
-                 proj.scripts.insert("python main".to_string(), "python main.py".to_string());
-            }
-            if !types.contains(&"Python") && !types.contains(&"Django") {
-                types.push("Python");
-            }
-        }
-        
-        if dir.join("docker-compose.yml").exists() {
-            proj.scripts.insert("docker up".to_string(), "docker-compose up".to_string());
-            proj.scripts.insert("docker down".to_string(), "docker-compose down".to_string());
-            types.push("Docker");
-        }
-        
-        if dir.join("pom.xml").exists() {
-            proj.scripts.insert("spring boot".to_string(), "mvn spring-boot:run".to_string());
-            proj.scripts.insert("mvn install".to_string(), "mvn clean install".to_string());
-            types.push("Java (Maven)");
-        }
-        
-        if let Ok(content) = fs::read_to_string(dir.join("composer.json")) {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(n) = json.get("name").and_then(|n| n.as_str()) {
-                    let short_name = n.split('/').last().unwrap_or(n);
-                    proj.name = short_name.to_string();
-                }
-                if let Some(s) = json.get("scripts").and_then(|s| s.as_object()) {
-                    for (k, _v) in s {
-                        proj.scripts.insert(k.clone(), format!("composer run-script {}", k));
-                    }
-                }
-            }
-            if !proj.scripts.contains_key("composer install") {
-                proj.scripts.insert("composer install".to_string(), "composer install".to_string());
-            }
-            if !proj.scripts.contains_key("php serve") {
-                proj.scripts.insert("php serve".to_string(), "php -S localhost:8000".to_string());
-            }
-            types.push("PHP (Composer)");
-        }
-
-        if dir.join("artisan").exists() {
-            proj.scripts.insert("artisan serve".to_string(), "php artisan serve".to_string());
-            proj.scripts.insert("artisan migrate".to_string(), "php artisan migrate".to_string());
-            if !types.iter().any(|t| t.contains("PHP")) {
-                types.push("Laravel (PHP)");
-            }
-        }
-
-        if dir.join("wp-config.php").exists() || dir.join("wp-content").exists() {
-            if !proj.scripts.contains_key("php serve") {
-                proj.scripts.insert("php serve".to_string(), "php -S localhost:8000".to_string());
-            }
-            if !types.iter().any(|t| t.contains("PHP")) {
-                types.push("WordPress (PHP)");
-            }
-        }
-
-        if dir.join("symfony.lock").exists() || dir.join("bin/console").exists() {
-            proj.scripts.insert("symfony serve".to_string(), "php bin/console server:run".to_string());
-            if !types.iter().any(|t| t.contains("PHP")) {
-                types.push("Symfony (PHP)");
-            }
-        }
-
-        if (dir.join("index.php").exists() || dir.join("server.php").exists()) && types.is_empty() {
-            proj.scripts.insert("php serve".to_string(), "php -S localhost:8000".to_string());
-            types.push("PHP");
-        }
-
-        if types.iter().any(|t| t.contains("PHP")) {
-            if !proj.scripts.contains_key("live server") {
-                proj.scripts.insert("live server".to_string(), "npx -y live-server".to_string());
-            }
-        }
-        
-        if dir.join("Gemfile").exists() {
-            proj.scripts.insert("rails server".to_string(), "rails server".to_string());
-            types.push("Ruby on Rails");
-        }
-        
-        if dir.join("index.html").exists() {
-            proj.scripts.insert("live server".to_string(), "npx -y live-server".to_string());
-            if !types.contains(&"Node.js") && !types.contains(&"Static Web") {
-                types.push("Static Web");
-            }
-        }
-        
-        if !types.is_empty() {
-            if types.contains(&"Rust") && types.contains(&"Node.js") {
-                proj.project_type = "Tauri (Rust+Node)".to_string();
-            } else {
-                proj.project_type = types.join(" + ");
-            }
-        }
-        
-        if !proj.scripts.is_empty() {
-            project_map.insert(dir_str, proj);
-        }
+fn changed() {
+    emit("changed", Value::Null);
+    if let Some(gw) = app().gateway.lock().unwrap().clone() {
+        gw.poke();
     }
-    
-    project_map.into_values().collect()
+    refresh_tray();
 }
 
-fn find_projects_recursive(dir: &Path, depth: u32, max_depth: u32, app: Option<&AppHandle>) -> Vec<PathBuf> {
-    let mut results = Vec::new();
-    if depth > max_depth { return results; }
-
-    if let Some(app) = app {
-        if depth == 0 {
-            let _ = app.emit("scan-progress", format!("Scanning {}...", dir.display()));
-        }
-    }
-
-    if let Ok(entries) = fs::read_dir(dir) {
-        let mut is_project = false;
-        let mut subdirs = Vec::new();
-        
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            let ignored = ["node_modules", ".git", "AppData", "Local", "Roaming", "Temp", ".npm", ".cache", "vendor", "$RECYCLE.BIN", "System Volume Information"];
-            
-            if file_name.starts_with('.') || ignored.contains(&file_name.as_str()) {
-                continue;
-            }
-
-            if path.is_dir() {
-                subdirs.push(path);
-            } else {
-                let indicators = ["package.json", "Cargo.toml", "manage.py", "go.mod", "main.py", "app.py", "requirements.txt", "docker-compose.yml", "pom.xml", "composer.json", "artisan", "wp-config.php", "index.php", "server.php", "symfony.lock", "Gemfile", "index.html"];
-                if indicators.contains(&file_name.as_str()) {
-                    is_project = true;
-                }
-            }
-        }
-        
-        if is_project {
-            results.push(dir.to_path_buf());
-        }
-        
-        for sub in subdirs {
-            results.extend(find_projects_recursive(&sub, depth + 1, max_depth, app));
-        }
-    }
-    results
+/// Run something slow away from the threads that keep the window alive.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Res<T> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| format!("Something went wrong: {e}"))
 }
 
-// Commands
+// ------------------------------------------------------------------ notices
+
+fn on_notice(notice: Notice) {
+    // Before the window exists there is nobody to tell.
+    let Some(app) = APP.get() else { return };
+    match notice {
+        Notice::Changed => changed(),
+        Notice::Output { key, lines } => {
+            if app.watching.lock().unwrap().as_deref() == Some(&key) {
+                emit("output", json!({ "key": key, "lines": lines }));
+            }
+        }
+        // Waits for the server to answer, and this runs on the thread that
+        // reads the server's output.
+        Notice::Port { key, port } => {
+            std::thread::spawn(move || publish(&key, port));
+        }
+        Notice::Ended { key, ended } => {
+            if let Some(gw) = app.gateway.lock().unwrap().clone() {
+                if let Some(port) = gw.preview_port(&key).filter(|_| ended.stopped) {
+                    app.tunnels.close(port);
+                }
+                gw.remove_preview(&key);
+            }
+            let name = app
+                .engine
+                .projects()
+                .into_iter()
+                .find(|p| p.path == keys::path_of(&key))
+                .map(|p| p.name)
+                .unwrap_or_else(|| catalog::folder_name(keys::path_of(&key)));
+            if let Some(p) = &ended.problem {
+                notify_if_away(&format!("{name} stopped"), &p.title);
+            }
+            let path = keys::path_of(&key).to_string();
+            std::thread::spawn(move || app.engine.refresh_git(Some(&path)));
+            emit("ended", json!({ "key": key, "name": name, "ended": ended }));
+        }
+    }
+}
+
+/// Offer a running server to the phone.
+fn publish(key: &str, port: u16) {
+    let Some(gw) = app().gateway.lock().unwrap().clone() else { return };
+    let there = || app().engine.runner().running().get(key).is_some_and(|r| r.port == Some(port));
+    if there() {
+        if let Err(e) = gw.add_preview(key, port) {
+            eprintln!("[devdeck] could not offer {key} to the phone: {e}");
+        }
+        // It may have crashed in the meantime, and its end was already handled.
+        // Left open, the address leads to whoever has that port now.
+        if !there() {
+            gw.remove_preview(key);
+        }
+    }
+    emit("changed", Value::Null);
+}
+
+/// A crash matters most when nobody is looking at the window.
+fn notify_if_away(title: &str, text: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    let Some(h) = HANDLE.get() else { return };
+    let here = h
+        .get_webview_window("main")
+        .is_some_and(|w| w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false));
+    if !here {
+        let _ = h.notification().builder().title(title).body(text).show();
+    }
+}
+
+// -------------------------------------------------------------------- state
+
+fn setting(key: &str) -> Option<String> {
+    app().db.lock().unwrap().setting(key)
+}
+
+fn setting_on(key: &str) -> bool {
+    setting(key).as_deref() == Some("1")
+}
+
+fn save(key: &str, value: &str) -> Res<()> {
+    app().db.lock().unwrap().set_setting(key, value)
+}
+
+/// Everything the window shows, in one answer.
 #[tauri::command]
-async fn scan_projects(root_dir: String) -> Result<Vec<ProjectInfo>, String> {
-    let paths = find_projects_recursive(Path::new(&root_dir), 0, 5, None);
-    Ok(parse_projects(paths))
+async fn app_state() -> Res<Value> {
+    blocking(|| {
+        let app = app();
+        let projects = app.engine.projects();
+        let gw = app.gateway.lock().unwrap().clone();
+
+        // A link exists while the project is public and its tunnel is open.
+        let mut shares: HashMap<String, String> = HashMap::new();
+        if let Some(gw) = &gw {
+            for p in projects.iter().filter(|p| p.visibility == "public") {
+                let url = p.scripts.iter().filter_map(|s| gw.preview_port(&s.key)).find_map(|port| app.tunnels.existing(port));
+                shares.extend(url.map(|u| (p.path.clone(), u)));
+            }
+        }
+
+        let openers = app.openers.lock().unwrap().get_or_insert_with(tools::openers).clone();
+        let remote = app.remote.lock().unwrap().clone();
+        let gateway_error = app.gateway_error.lock().unwrap().clone();
+        let info = gw.as_ref().map(|g| g.info());
+        let db = app.db.lock().unwrap();
+        let workspaces: Vec<Value> = db
+            .workspaces()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| json!({ "name": catalog::folder_name(&w), "found": Path::new(&w).is_dir(), "path": w }))
+            .collect();
+        json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "os": std::env::consts::OS,
+            "computer": system::hostname(),
+            "migrated": db.is_migrated(),
+            "scanning": app.engine.is_scanning(),
+            "workspaces": workspaces,
+            "projects": projects,
+            "resume": app.engine.resume_list(),
+            "openers": openers,
+            "shares": shares,
+            "settings": {
+                "theme": db.setting("theme").unwrap_or_else(|| "system".into()),
+                "editor": db.setting("defaultIde").map(|s| s.trim_matches('"').to_string()),
+                "close_quits": db.setting("close_quits").as_deref() == Some("1"),
+            },
+            "phone": {
+                "on": info.is_some(),
+                "error": gateway_error,
+                "address": info.as_ref().and_then(|i| i.lan_url.clone()),
+                "code": info.as_ref().map(|i| i.code.clone()),
+                "connected": db.session_count(),
+            },
+            "remote": remote,
+            "account": cloud::stored_email(&db),
+        })
+    })
+    .await
 }
 
+/// The window has something to show, so show it.
+#[tauri::command]
+fn ready() {
+    show_window();
+}
 
+// ----------------------------------------------------------------- projects
 
 #[tauri::command]
-fn get_node_processes() -> Result<Vec<NodeProcess>, String> {
-    let script = r#"
-        Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Select-Object ProcessId, CommandLine | ConvertTo-Json
-    "#;
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-Command", script])
-        .apply_cross_platform_flags()
-        .output()
-        .map_err(|e| e.to_string())?;
-        
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap_or(serde_json::Value::Array(vec![]));
-    
-    let mut arr = vec![];
-    if json.is_array() {
-        arr = json.as_array().unwrap().clone();
-    } else if json.is_object() {
-        arr.push(json);
-    }
-    
-    let mut result = Vec::new();
-    let current_pid = std::process::id();
-    
-    for p in arr {
-        let pid = p.get("ProcessId").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let cmd = p.get("CommandLine").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        
-        if pid == current_pid || cmd.is_empty() { continue; }
-        if cmd.to_lowercase().contains("electron") && cmd.to_lowercase().contains("project-manager-app") { continue; }
-        
-        let mut project_path = "Unknown Path".to_string();
-        if let Some(idx) = cmd.find("node_modules") {
-            let substr = &cmd[0..idx];
-            if let Some(start) = substr.rfind(|c| c == '\'' || c == '"' || c == ' ') {
-                project_path = substr[start+1..].trim().to_string();
-            } else {
-                project_path = substr.trim().to_string();
-            }
-            if project_path.ends_with("\\") {
-                project_path.pop();
-            }
-        }
-        
-        let lower_path = project_path.to_lowercase();
-        let mut is_global = false;
-        let mut global_pkg = String::new();
-
-        if lower_path.contains("npm-cache\\_npx") || 
-           lower_path.contains("program files\\nodejs") || 
-           lower_path.contains("program files (x86)\\nodejs") ||
-           lower_path.contains("nvm\\v") ||
-           lower_path.contains("yarn\\global") {
-            is_global = true;
-            if let Some(idx) = cmd.find("node_modules\\") {
-                let after = &cmd[idx + 13..];
-                if let Some(slash) = after.find('\\') {
-                    global_pkg = after[0..slash].to_string();
-                } else if let Some(space) = after.find(' ') {
-                    global_pkg = after[0..space].to_string();
-                } else {
-                    global_pkg = after.to_string();
-                }
-            }
-        }
-
-        if is_global {
-            if !global_pkg.is_empty() {
-                project_path = format!("Global Tool: {}", global_pkg);
-            } else {
-                project_path = "Global Node Process".to_string();
-            }
-        }
-
-        
-        let mut script_type = "Node Process".to_string();
-        if cmd.contains("npm-cli.js") { script_type = "NPM Wrapper".to_string(); }
-        else if cmd.contains("next") { script_type = "Next.js".to_string(); }
-        else if cmd.contains("vite") { script_type = "Vite".to_string(); }
-        else if cmd.contains("nodemon") { script_type = "Nodemon".to_string(); }
-        else if cmd.contains("npm") { script_type = "NPM Script".to_string(); }
-        
-        if script_type != "NPM Wrapper" {
-            result.push(NodeProcess {
-                pid,
-                command: cmd,
-                projectPath: project_path,
-                process_type: script_type,
-            });
-        }
-    }
-    
-    Ok(result)
+async fn start_project(path: String) -> Res<()> {
+    blocking(move || app().engine.start_project(&path)).await?
 }
 
 #[tauri::command]
-fn kill_process(pid: u32) -> Result<String, String> {
-    let output = Command::new("C:\\Windows\\System32\\taskkill.exe")
-        .args(["/PID", &pid.to_string(), "/F", "/T"])
-        .apply_cross_platform_flags()
-        .output()
-        .map_err(|e| e.to_string())?;
-        
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    
-    if !output.status.success() {
-        return Err(format!("Taskkill failed: {} {}", stdout, stderr));
-    }
-    
-    Ok(format!("{} {}", stdout, stderr))
+async fn stop_project(path: String) -> Res<()> {
+    blocking(move || app().engine.stop_project(&path)).await
 }
-
-// Resolves the command's binary before spawning so that tools installed after
-// this app started (or living in XAMPP/Herd/Laragon) are reachable from `cmd`.
-#[cfg(target_os = "windows")]
-fn prepare_command_environment(command_str: &str) {
-    if let Some(binary) = command_str.trim().split_whitespace().next() {
-        let binary = binary.trim_matches('"').to_lowercase();
-        if !binary.is_empty() {
-            ensure_tool_available(&binary);
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn prepare_command_environment(_command_str: &str) {}
 
 #[tauri::command]
-fn run_custom_command(app: AppHandle, state: State<AppState>, project_path: String, command_str: String) -> Result<(), String> {
-    let script_name = format!("$ {}", command_str);
-    let process_key = format!("{}:{}", project_path, script_name);
-    
-    if state.active_processes.lock().unwrap().contains_key(&process_key) {
-        return Err("Process is already running".to_string());
+async fn start_script(key: String) -> Res<()> {
+    blocking(move || app().engine.start_script(&key)).await?
+}
+
+#[tauri::command]
+async fn stop_script(key: String) -> Res<()> {
+    blocking(move || app().engine.stop(&key)).await
+}
+
+#[tauri::command]
+async fn restart_script(key: String) -> Res<()> {
+    blocking(move || app().engine.restart(&key)).await?
+}
+
+#[tauri::command]
+async fn run_command(path: String, line: String) -> Res<String> {
+    blocking(move || app().engine.run_command(&path, &line)).await?
+}
+
+#[tauri::command]
+async fn send_input(key: String, text: String) -> Res<()> {
+    blocking(move || app().engine.runner().input(&key, &text)).await?
+}
+
+#[tauri::command]
+async fn stop_everything() -> Res<()> {
+    blocking(|| app().engine.stop_everything()).await
+}
+
+/// Follow one script's output, or none. Returns what it has printed so far.
+#[tauri::command]
+fn watch_log(key: Option<String>) -> Vec<processes::LogLine> {
+    *app().watching.lock().unwrap() = key.clone();
+    key.map(|k| app().engine.runner().log().since(&k, None)).unwrap_or_default()
+}
+
+#[tauri::command]
+fn clear_log(key: String) {
+    app().engine.runner().log().clear(&key);
+}
+
+#[tauri::command]
+async fn fix_problem(key: String) -> Res<()> {
+    blocking(move || app().engine.fix(&key)).await?
+}
+
+#[tauri::command]
+fn dismiss_problem(key: String) {
+    app().engine.dismiss_problem(&key);
+}
+
+#[tauri::command]
+async fn project_checks(path: String) -> Res<Vec<health::Check>> {
+    blocking(move || app().engine.checks(&path)).await?
+}
+
+#[tauri::command]
+async fn fix_check(path: String, action: String) -> Res<()> {
+    if action == "open_env" {
+        return blocking(move || open_file(&Path::new(&path).join(".env"))).await?;
     }
-    prepare_command_environment(&command_str);
+    blocking(move || app().engine.fix_check(&path, &action)).await?
+}
 
-    let mut child = Command::new("cmd")
-        .args(["/C", &command_str])
-        .current_dir(&project_path)
-        .apply_cross_platform_flags()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    
-    state.active_processes.lock().unwrap().insert(process_key.clone(), child);
-    let detected_ports = state.detected_ports.clone();
-    state.processes.register(&process_key, &project_path, &script_name, &command_str);
-    let _ = app.emit("process-started", serde_json::json!({ "processKey": process_key }));
-    
-    let pk1 = process_key.clone();
-    let app1 = app.clone();
-    let ports1 = detected_ports.clone();
-    let reg1 = state.processes.clone();
-    thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            if let Ok(l) = line {
-                note_detected_port(&app1, &ports1, &pk1, &l);
-                reg1.append(&pk1, "stdout", &l);
-                let _ = app1.emit("process-output", serde_json::json!({ "processKey": pk1, "type": "stdout", "data": format!("{}\n", l) }));
+/// Start again what was running when DevDeck was last closed, or drop it.
+#[tauri::command]
+async fn resume(start: bool) -> Res<()> {
+    blocking(move || {
+        let list = app().engine.resume_list();
+        app().engine.clear_resume();
+        for path in list.iter().filter(|_| start) {
+            if let Err(e) = app().engine.start_project(path) {
+                eprintln!("[devdeck] could not start {path} again: {e}");
             }
         }
-    });
+    })
+    .await
+}
 
-    let pk2 = process_key.clone();
-    let app2 = app.clone();
-    let ports2 = detected_ports.clone();
-    let reg2 = state.processes.clone();
-    thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines() {
-            if let Ok(l) = line {
-                note_detected_port(&app2, &ports2, &pk2, &l);
-                reg2.append(&pk2, "stderr", &l);
-                let _ = app2.emit("process-output", serde_json::json!({ "processKey": pk2, "type": "stderr", "data": format!("{}\n", l) }));
-            }
+#[derive(serde::Deserialize)]
+struct ProjectChange {
+    /// An empty name goes back to the folder's.
+    name: Option<String>,
+    pinned: Option<bool>,
+    hidden: Option<bool>,
+    /// An empty list lets DevDeck decide again.
+    main: Option<Vec<String>>,
+}
+
+#[tauri::command]
+fn update_project(path: String, change: ProjectChange) -> Res<()> {
+    {
+        let db = app().db.lock().unwrap();
+        if let Some(n) = change.name {
+            db.set_custom_name(&path, Some(n.trim()).filter(|n| !n.is_empty()))?;
         }
-    });
-
-    let pk3 = process_key.clone();
-    let app3 = app.clone();
-    let active_procs = state.active_processes.clone();
-    let ports3 = detected_ports.clone();
-    thread::spawn(move || {
-        loop {
-            thread::sleep(std::time::Duration::from_millis(500));
-            let mut is_running = false;
-            if let Some(child_ref) = active_procs.lock().unwrap().get_mut(&pk3) {
-                if let Ok(Some(_status)) = child_ref.try_wait() {
-                    is_running = false;
-                } else {
-                    is_running = true;
-                }
-            }
-            if !is_running {
-                active_procs.lock().unwrap().remove(&pk3);
-                ports3.lock().unwrap().remove(&pk3);
-                unpublish_preview(&app3, &pk3);
-                let _ = app3.emit("process-closed", serde_json::json!({ "processKey": pk3, "code": 0 }));
-                update_tray_menu(&app3);
-                break;
-            }
+        if let Some(v) = change.pinned {
+            db.set_pinned(&path, v)?;
         }
-    });
-
-    update_tray_menu(&app);
+        if let Some(v) = change.hidden {
+            db.set_hidden(&path, v)?;
+        }
+        if let Some(v) = change.main {
+            db.set_start_scripts(&path, &v)?;
+        }
+    }
+    changed();
     Ok(())
 }
 
-/// Record a port scraped from process output and tell the frontend about it.
-///
-/// Re-announcing is suppressed: dev servers reprint their banner on every
-/// rebuild, and the gateway only cares when the port actually changes.
-fn note_detected_port(
-    app: &AppHandle,
-    ports: &Arc<Mutex<HashMap<String, u16>>>,
-    process_key: &str,
-    line: &str,
-) {
-    // Registering the preview needs the app state, which is reachable from the
-    // handle; see `publish_preview` below.
-    let Some(port) = ports::detect_port(line) else { return };
+// --------------------------------------------------------------- workspaces
 
-    {
-        let mut map = ports.lock().unwrap();
-        if map.get(process_key) == Some(&port) {
-            return;
-        }
-        map.insert(process_key.to_string(), port);
-    }
-
-    let preview_port = publish_preview(app, process_key, port);
-
-    let _ = app.emit(
-        "process-port-detected",
-        serde_json::json!({
-            "processKey": process_key,
-            "port": port,
-            "previewPort": preview_port,
-        }),
-    );
+/// Ask for a folder. Returns it, or nothing when the dialog was closed.
+#[tauri::command]
+async fn pick_workspace() -> Res<Option<String>> {
+    let picked = rfd::AsyncFileDialog::new().set_title("Choose the folder your projects are in").pick_folder().await;
+    let Some(folder) = picked else { return Ok(None) };
+    let path = folder.path().to_string_lossy().to_string();
+    add_workspace(path.clone()).await?;
+    Ok(Some(path))
 }
 
-/// Expose a freshly detected dev server through the gateway, if it is running.
-///
-/// Returns the public port the project is reachable on, or `None` when the
-/// gateway is off — in which case the project is simply local-only.
-fn publish_preview(app: &AppHandle, process_key: &str, upstream_port: u16) -> Option<u16> {
-    let state = app.state::<AppState>();
-    let guard = state.gateway.lock().unwrap();
-    let gw = guard.as_ref()?;
-    match gw.add_preview(process_key, upstream_port) {
-        Ok(p) => Some(p),
+#[tauri::command]
+async fn add_workspace(path: String) -> Res<()> {
+    blocking(move || {
+        if !Path::new(&path).is_dir() {
+            return Err("That folder does not exist".to_string());
+        }
+        app().db.lock().unwrap().add_workspace(&path)?;
+        app().engine.rescan();
+        Ok(())
+    })
+    .await?
+}
+
+#[tauri::command]
+fn remove_workspace(path: String) -> Res<()> {
+    app().db.lock().unwrap().remove_workspace(&path)?;
+    changed();
+    Ok(())
+}
+
+#[tauri::command]
+async fn rescan() -> Res<()> {
+    blocking(|| {
+        *app().openers.lock().unwrap() = None;
+        app().engine.rescan();
+    })
+    .await
+}
+
+#[tauri::command]
+async fn refresh_git(path: Option<String>) -> Res<()> {
+    blocking(move || app().engine.refresh_git(path.as_deref())).await
+}
+
+/// Take over what a version before 1.1 kept in the browser's storage.
+#[tauri::command]
+async fn import_legacy(legacy: db::LegacyState) -> Res<()> {
+    blocking(move || {
+        app().db.lock().unwrap().import_legacy(&legacy)?;
+        app().engine.rescan();
+        Ok(())
+    })
+    .await?
+}
+
+// -------------------------------------------------------------------- ports
+
+#[tauri::command]
+async fn list_ports() -> Res<Vec<netports::PortRow>> {
+    blocking(|| app().engine.ports()).await
+}
+
+#[tauri::command]
+async fn free_port(port: u16) -> Res<()> {
+    blocking(move || app().engine.free_port(port)).await?
+}
+
+// ------------------------------------------------------------------ opening
+
+#[tauri::command]
+fn open_with(path: String, id: String) -> Res<()> {
+    tools::open_with(&id, Path::new(&path))
+}
+
+/// Open a web address. Nothing else: this takes text from project output, and
+/// `file:` or a program name must not get through.
+#[tauri::command]
+fn open_url(url: String) -> Res<()> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("That is not a web address".into());
+    }
+    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| format!("Could not open the browser: {e}"))
+}
+
+fn open_file(file: &Path) -> Res<()> {
+    let editor = setting("defaultIde").map(|e| e.trim_matches('"').to_string());
+    if let Some(e) = editor.filter(|e| tools::openers().iter().any(|o| o.id == *e && o.kind == "editor")) {
+        return tools::open_with(&e, file);
+    }
+    // `.env` has no program assigned to it on a fresh computer.
+    let program = if cfg!(windows) { "notepad" } else { "" };
+    if program.is_empty() {
+        return system::open_path(file);
+    }
+    std::process::Command::new(program).arg(file).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+// ----------------------------------------------------------------- settings
+
+#[tauri::command]
+fn set_setting(key: String, value: String) -> Res<()> {
+    match (key.as_str(), value.as_str()) {
+        ("theme", "system" | "light" | "dark") => {
+            save("theme", &value)?;
+            apply_theme();
+        }
+        ("editor", _) => save("defaultIde", &value)?,
+        ("close_quits", "0" | "1") => save("close_quits", &value)?,
+        _ => return Err("That is not a setting".into()),
+    }
+    changed();
+    Ok(())
+}
+
+/// Colour the title bar like the rest of the window.
+fn apply_theme() {
+    let theme = match setting("theme").as_deref() {
+        Some("light") => Some(tauri::Theme::Light),
+        Some("dark") => Some(tauri::Theme::Dark),
+        _ => None,
+    };
+    if let Some(w) = HANDLE.get().and_then(|h| h.get_webview_window("main")) {
+        let _ = w.set_theme(theme);
+    }
+}
+
+// -------------------------------------------------------------------- phone
+
+fn start_gateway() -> Res<()> {
+    let app = app();
+    if app.gateway.lock().unwrap().is_some() {
+        return Ok(());
+    }
+    let share: gateway::Share = Arc::new(|port| self::app().tunnels.open(port));
+    let result = Gateway::start(app.db.clone(), app.engine.clone(), share);
+    *app.gateway_error.lock().unwrap() = result.as_ref().err().cloned();
+    *app.gateway.lock().unwrap() = Some(Arc::new(result?));
+    // Servers that were already up when the phone was let in.
+    for (key, run) in app.engine.runner().running() {
+        if let Some(port) = run.port {
+            publish(&key, port);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_phone_access(on: bool) -> Res<()> {
+    blocking(move || {
+        save("phone_access", if on { "1" } else { "0" })?;
+        let result = if on {
+            start_gateway()
+        } else {
+            remote_down();
+            if let Some(gw) = app().gateway.lock().unwrap().take() {
+                gw.shutdown();
+            }
+            Ok(())
+        };
+        changed();
+        result
+    })
+    .await?
+}
+
+/// The QR code, as an image the window can draw.
+#[tauri::command]
+fn pairing_qr() -> Res<String> {
+    let gw = app().gateway.lock().unwrap().clone().ok_or("Phone access is off")?;
+    let url = gw.info().pair_url.ok_or("This computer is not on a network")?;
+    gateway::qr_svg(&url)
+}
+
+#[tauri::command]
+fn disconnect_phones() -> Res<()> {
+    auth::revoke_all_sessions(&app().db.lock().unwrap())?;
+    changed();
+    Ok(())
+}
+
+// ------------------------------------------------------ access from anywhere
+
+fn set_remote(state: &'static str, url: Option<String>, error: Option<String>) {
+    *app().remote.lock().unwrap() = Remote { state, url, error };
+    changed();
+}
+
+fn remote_up() -> Res<()> {
+    start_gateway()?;
+    let port = app().gateway.lock().unwrap().as_ref().map(|g| g.info().port).ok_or("Phone access is off")?;
+    if app().remote.lock().unwrap().state != "on" {
+        set_remote("starting", None, None);
+    }
+    match app().tunnels.open(port) {
+        Ok(url) => {
+            // Known to the account, so the phone finds this computer without
+            // being told where it is.
+            let error = register_address(Some(&url)).err();
+            set_remote("on", Some(url), error);
+            Ok(())
+        }
         Err(e) => {
-            eprintln!("[devdeck] could not publish preview for {process_key}: {e}");
+            set_remote("off", None, Some(e.clone()));
+            Err(e)
+        }
+    }
+}
+
+fn remote_down() {
+    let was_on = app().remote.lock().unwrap().state != "off";
+    app().tunnels.close_all();
+    if was_on {
+        // A dead address left behind makes the phone show this computer as on
+        // and then fail to reach it.
+        let _ = register_address(None);
+    }
+    set_remote("off", None, None);
+}
+
+#[tauri::command]
+async fn set_remote_access(on: bool) -> Res<()> {
+    blocking(move || {
+        save("remote_anywhere", if on { "1" } else { "0" })?;
+        if on {
+            save("phone_access", "1")?;
+            remote_up()
+        } else {
+            remote_down();
+            Ok(())
+        }
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn remote_ready() -> Res<bool> {
+    blocking(tunnel::is_installed).await
+}
+
+#[tauri::command]
+async fn install_remote() -> Res<()> {
+    blocking(|| tools::install("cloudflared")).await?
+}
+
+/// Give a project a public address, for showing it to someone.
+#[tauri::command]
+async fn share_project(path: String) -> Res<String> {
+    blocking(move || {
+        start_gateway()?;
+        let gw = app().gateway.lock().unwrap().clone().ok_or("Phone access is off")?;
+        let project = app().engine.projects().into_iter().find(|p| p.path == path).ok_or("DevDeck does not know that project")?;
+        let port = project
+            .scripts
+            .iter()
+            .find_map(|s| gw.preview_port(&s.key))
+            .ok_or("Start the project first. There is a link once it has a page to show.")?;
+        let url = app().tunnels.open(port)?;
+        // Only once the address exists: a failure must not leave it public.
+        auth::set_visibility(&app().db.lock().unwrap(), &path, auth::Visibility::Public)?;
+        changed();
+        Ok(url)
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn unshare_project(path: String) -> Res<()> {
+    blocking(move || {
+        auth::set_visibility(&app().db.lock().unwrap(), &path, auth::Visibility::Private)?;
+        if let Some(gw) = app().gateway.lock().unwrap().clone() {
+            for s in app().engine.projects().into_iter().filter(|p| p.path == path).flat_map(|p| p.scripts) {
+                if let Some(port) = gw.preview_port(&s.key) {
+                    app().tunnels.close(port);
+                }
+            }
+        }
+        changed();
+        Ok(())
+    })
+    .await?
+}
+
+// ------------------------------------------------------------------ account
+
+/// A sign-in that is good right now, renewing it if it has run out.
+fn fresh_account() -> Option<(cloud::CloudConfig, cloud::CloudSession)> {
+    let app = app();
+    let cfg = cloud::config(&app.db.lock().unwrap())?;
+    let good = || app.account.lock().unwrap().clone().filter(|s| s.expires_at - runner::now() > 120);
+    if let Some(s) = good() {
+        return Some((cfg, s));
+    }
+    let _one_at_a_time = app.renewing.lock().unwrap();
+    if let Some(s) = good() {
+        return Some((cfg, s));
+    }
+    let token = cloud::stored_refresh(&app.db.lock().unwrap())?;
+    match cloud::refresh(&cfg, &token) {
+        Ok(s) => {
+            keep_account(&s).ok()?;
+            Some((cfg, s))
+        }
+        Err(cloud::RefreshError::Refused(e)) => {
+            eprintln!("[devdeck] the account was signed out: {e}");
+            *app.account.lock().unwrap() = None;
+            let _ = cloud::clear_owner(&app.db.lock().unwrap());
+            changed();
+            None
+        }
+        // Kept as it is. It is tried again in a minute.
+        Err(cloud::RefreshError::Unreachable(e)) => {
+            eprintln!("[devdeck] account: {e}");
             None
         }
     }
 }
 
-/// Withdraw a project's preview once its process is gone.
-fn unpublish_preview(app: &AppHandle, process_key: &str) {
-    let state = app.state::<AppState>();
-    // Bind the guard: `if let` would otherwise drop the temporary while `gw`
-    // still borrows from it.
-    let guard = state.gateway.lock().unwrap();
-    if let Some(gw) = guard.as_ref() {
-        gw.remove_preview(process_key);
+fn keep_account(s: &cloud::CloudSession) -> Res<()> {
+    let db = app().db.lock().unwrap();
+    cloud::save_refresh(&db, &s.refresh_token)?;
+    cloud::save_email(&db, &s.email)?;
+    cloud::set_owner(&db, &s.user_id)?;
+    drop(db);
+    *app().account.lock().unwrap() = Some(s.clone());
+    Ok(())
+}
+
+/// Tell the account where this computer is, or that it is nowhere.
+fn register_address(url: Option<&str>) -> Res<()> {
+    let signed_in = cloud::stored_refresh(&app().db.lock().unwrap()).is_some();
+    if !signed_in {
+        return Ok(());
     }
+    let (cfg, s) = fresh_account().ok_or("Your account could not be reached, so your phone may not find this computer yet.")?;
+    cloud::upsert_device(&cfg, &s.access_token, &s.user_id, &system::hostname(), url)
+}
+
+fn cloud_config() -> Res<cloud::CloudConfig> {
+    cloud::config(&app().db.lock().unwrap()).ok_or_else(|| "This copy of DevDeck has no account service".into())
 }
 
 #[tauri::command]
-fn gateway_start(
-    app: AppHandle,
-    state: State<AppState>,
-) -> Result<gateway::GatewayInfo, String> {
-    let mut guard = state.gateway.lock().unwrap();
-    if let Some(gw) = guard.as_ref() {
-        return Ok(gw.info());
-    }
-    let controls = {
-        let stop_app = app.clone();
-        let restart_app = app.clone();
-        let start_app = app.clone();
-        let share_tunnels = state.tunnels.clone();
-        let running_app = app.clone();
-        let input_app = app.clone();
-        let custom_app = app.clone();
-        gateway::Controls {
-            stop: Arc::new(move |key: String| halt_process(&stop_app, &key)),
-            restart: Arc::new(move |key: String| restart_process(&restart_app, &key)),
-            start: Arc::new(move |key: String| begin_process(&start_app, &key)),
-            share: Arc::new(move |port: u16| share_tunnels.lock().unwrap().open(port)),
-            running: Arc::new(move || {
-                running_app
-                    .state::<AppState>()
-                    .active_processes
-                    .lock()
-                    .unwrap()
-                    .keys()
-                    .cloned()
-                    .collect()
-            }),
-            input: Arc::new(move |key: String, text: String| {
-                write_to_stdin(input_app.state::<AppState>(), key, text)
-            }),
-            custom: Arc::new(move |path: String, command: String| {
-                let app = custom_app.clone();
-                let state = app.state::<AppState>();
-                run_custom_command(app.clone(), state, path, command)
-            }),
+async fn sign_in(email: String, password: String) -> Res<()> {
+    blocking(move || {
+        let session = cloud::sign_in(&cloud_config()?, &email, &password)?;
+        keep_account(&session)?;
+        let url = app().remote.lock().unwrap().url.clone();
+        if let Some(url) = url {
+            if let Err(e) = register_address(Some(&url)) {
+                eprintln!("[devdeck] signed in, but could not register this computer: {e}");
+            }
         }
+        changed();
+        Ok(())
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn sign_up(email: String, password: String) -> Res<String> {
+    blocking(move || cloud::sign_up(&cloud_config()?, &email, &password)).await?
+}
+
+#[tauri::command]
+async fn reset_password(email: String) -> Res<String> {
+    blocking(move || cloud::request_password_reset(&cloud_config()?, &email)).await?
+}
+
+#[tauri::command]
+async fn sign_out() -> Res<()> {
+    blocking(|| {
+        let _ = register_address(None);
+        *app().account.lock().unwrap() = None;
+        cloud::clear_owner(&app().db.lock().unwrap())?;
+        changed();
+        Ok(())
+    })
+    .await?
+}
+
+// ------------------------------------------------------------- window, tray
+
+fn show_window() {
+    if let Some(w) = HANDLE.get().and_then(|h| h.get_webview_window("main")) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Keep the tray menu listing what is running.
+///
+/// Compared first, because this is called on every change and rebuilding a
+/// menu closes it under the pointer.
+fn refresh_tray() {
+    let Some(h) = HANDLE.get() else { return };
+    let running: Vec<(String, String)> =
+        app().engine.projects().into_iter().filter(|p| p.running).map(|p| (p.path, p.name)).collect();
+    {
+        let mut last = app().tray.lock().unwrap();
+        if *last == running && !running.is_empty() {
+            return;
+        }
+        *last = running.clone();
+    }
+    let handle = h.clone();
+    let _ = h.run_on_main_thread(move || {
+        if let Err(e) = build_tray(&handle, &running) {
+            eprintln!("[devdeck] tray menu: {e}");
+        }
+    });
+}
+
+fn build_tray(h: &AppHandle, running: &[(String, String)]) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    let menu = Menu::new(h)?;
+    menu.append(&MenuItem::with_id(h, "show", "Open DevDeck", true, None::<&str>)?)?;
+    menu.append(&PredefinedMenuItem::separator(h)?)?;
+    if running.is_empty() {
+        menu.append(&MenuItem::with_id(h, "none", "Nothing is running", false, None::<&str>)?)?;
+    }
+    for (path, name) in running {
+        menu.append(&MenuItem::with_id(h, format!("stop:{path}"), format!("Stop {name}"), true, None::<&str>)?)?;
+    }
+    if running.len() > 1 {
+        menu.append(&MenuItem::with_id(h, "stop_all", "Stop everything", true, None::<&str>)?)?;
+    }
+    menu.append(&PredefinedMenuItem::separator(h)?)?;
+    menu.append(&MenuItem::with_id(h, "quit", "Quit DevDeck", true, None::<&str>)?)?;
+    let tip = match running.len() {
+        0 => "DevDeck".to_string(),
+        1 => format!("DevDeck: {} is running", running[0].1),
+        n => format!("DevDeck: {n} projects are running"),
     };
-    let gw = gateway::Gateway::start(state.db.clone(), state.processes.clone(), controls)?;
-    let info = gw.info();
-    *guard = Some(gw);
-    drop(guard);
-
-    // Adopt any dev servers that were already running before the gateway came up.
-    let known: Vec<(String, u16)> = state
-        .detected_ports
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(k, v)| (k.clone(), *v))
-        .collect();
-    if let Some(gw) = state.gateway.lock().unwrap().as_ref() {
-        for (key, port) in known {
-            let _ = gw.add_preview(&key, port);
-        }
+    if let Some(tray) = h.tray_by_id("main") {
+        tray.set_menu(Some(menu))?;
+        let _ = tray.set_tooltip(Some(tip));
     }
-    Ok(info)
+    Ok(())
 }
 
-#[tauri::command]
-fn gateway_stop(state: State<AppState>) -> Result<(), String> {
-    // Tunnels point at gateway ports, so they die with it rather than lingering
-    // as cloudflared processes routing to nothing.
-    state.tunnels.lock().unwrap().close_all();
-    if let Some(mut gw) = state.gateway.lock().unwrap().take() {
+fn on_menu(h: &AppHandle, id: &str) {
+    match id {
+        "show" => show_window(),
+        "quit" => h.exit(0),
+        // Stopping waits for the processes to go, and this is the thread that
+        // draws the window.
+        "stop_all" => {
+            std::thread::spawn(|| app().engine.stop_everything());
+        }
+        _ => {
+            if let Some(path) = id.strip_prefix("stop:").map(String::from) {
+                std::thread::spawn(move || app().engine.stop_project(&path));
+            }
+        }
+    }
+}
+
+/// Leave nothing behind: no servers, no tunnels, no dead address.
+fn shut_down() {
+    let app = app();
+    if app.leaving.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let was_remote = app.remote.lock().unwrap().state == "on";
+    app.engine.shut_down();
+    app.tunnels.close_all();
+    if let Some(gw) = app.gateway.lock().unwrap().take() {
         gw.shutdown();
+        // Its runtime may not be taken apart on this thread, and the process
+        // is about to end anyway.
+        std::mem::forget(gw);
     }
-    Ok(())
-}
-
-/// SVG QR encoding the pairing URL, for the desktop "Remote" panel.
-#[tauri::command]
-fn gateway_pair_qr(state: State<AppState>) -> Result<String, String> {
-    let guard = state.gateway.lock().unwrap();
-    let gw = guard.as_ref().ok_or("Gateway is not running")?;
-    let url = gw
-        .info()
-        .pair_url
-        .ok_or("No LAN address available - are you connected to a network?")?;
-    gateway::qr_svg(&url)
-}
-
-/// Is cloudflared available for remote access?
-#[tauri::command]
-fn tunnel_available() -> bool {
-    tunnel::is_installed()
-}
-
-/// Install cloudflared via Winget, for the "remote access" opt-in.
-#[tauri::command]
-async fn tunnel_install() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(tunnel::install)
-        .await
-        .map_err(|e| format!("install task failed: {e}"))?
-}
-
-/// Expose the gateway's control plane publicly and return its URL.
-///
-/// This is what makes the project list reachable from another network. Sharing
-/// an individual project additionally needs [`tunnel_share_project`], because a
-/// quick tunnel covers exactly one port.
-#[tauri::command]
-async fn tunnel_start(state: State<'_, AppState>) -> Result<String, String> {
-    let port = {
-        let guard = state.gateway.lock().unwrap();
-        guard
-            .as_ref()
-            .ok_or("Turn on the gateway first")?
-            .info()
-            .control_port
-    };
-    let url = open_tunnel(state.tunnels.clone(), port).await?;
-
-    // Advertise the new hostname so a paired phone finds it without being
-    // re-paired. A rendezvous failure must not fail the tunnel itself - the
-    // URL still works, it just has to be typed in.
-    let db = state.db.clone();
-    let publish_url = url.clone();
-    let published = tauri::async_runtime::spawn_blocking(move || {
-        rendezvous::publish(&db.lock().unwrap(), &publish_url)
-    })
-    .await
-    .map_err(|e| format!("publish task failed: {e}"))?;
-
-    if let Err(e) = published {
-        eprintln!("[devdeck] tunnel is up but the rendezvous rejected it: {e}");
+    if was_remote {
+        // Worth a moment, not worth making anyone wait for a slow network.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = register_address(None);
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(3));
     }
-
-    // Advertise under the cloud account too, so signing in on a phone is enough
-    // to find this machine. Best effort: the tunnel works regardless.
-    if let Err(e) = publish_to_cloud(&state, &url).await {
-        eprintln!("[devdeck] could not register this machine with the cloud: {e}");
-    }
-
-    Ok(url)
 }
 
-/// Expose one project's preview port publicly.
 #[tauri::command]
-async fn tunnel_share_project(state: State<'_, AppState>, preview_port: u16) -> Result<String, String> {
-    open_tunnel(state.tunnels.clone(), preview_port).await
+fn quit(handle: AppHandle) {
+    handle.exit(0);
 }
 
-/// A shareable address for one running project.
-///
-/// The desktop used to build this itself as `<gateway tunnel>/p/<port>`, a path
-/// that has never existed - one listener per project is the whole design, and
-/// the prefix approach was rejected because it breaks absolute asset URLs.
-/// Every link copied from the desktop was a 404.
-///
-/// Deliberately carries no preview key. A copied link is for other people, so
-/// whether it opens is the project's visibility setting to decide - otherwise
-/// "Only me" would mean nothing.
-#[tauri::command]
-async fn gateway_share_link(state: State<'_, AppState>, key: String) -> Result<String, String> {
-    let port = {
-        let guard = state.gateway.lock().unwrap();
-        let gw = guard.as_ref().ok_or("Sharing is off")?;
-        gw.preview_list()
-            .into_iter()
-            .find(|(k, _, _)| *k == key)
-            .map(|(_, port, _)| port)
-            .ok_or("That project is not running")?
+// --------------------------------------------------------------- background
+
+/// What should be running because it was last time.
+fn restore() {
+    system::adopt_login_path();
+    app().engine.rescan();
+    // Phones paired with an older version expect to be let in without anyone
+    // opening the settings first.
+    let known_phones = {
+        let db = app().db.lock().unwrap();
+        db.setting("phone_access").is_none() && (db.session_count() > 0 || cloud::owner(&db).is_some())
     };
-    open_tunnel(state.tunnels.clone(), port).await
-}
-
-/// Shared body for the tunnel commands above.
-///
-/// Opening a tunnel blocks for up to 45s waiting on Cloudflare, so it runs on
-/// the blocking pool rather than stalling the UI thread.
-async fn open_tunnel(
-    tunnels: Arc<Mutex<tunnel::TunnelManager>>,
-    port: u16,
-) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || tunnels.lock().unwrap().open(port))
-        .await
-        .map_err(|e| format!("tunnel task failed: {e}"))?
-}
-
-/// Register this machine's current tunnel URL under the signed-in account.
-async fn publish_to_cloud(state: &State<'_, AppState>, url: &str) -> Result<(), String> {
-    let (cfg, token, user_id) = {
-        let db = state.db.lock().unwrap();
-        let Some(cfg) = cloud::config(&db) else {
-            return Ok(()); // no cloud project: nothing to do
-        };
-        let guard = state.cloud_session.lock().unwrap();
-        let Some(session) = guard.as_ref() else {
-            return Ok(()); // not signed in
-        };
-        (cfg, session.access_token.clone(), session.user_id.clone())
-    };
-
-    let name = hostname();
-    let url = url.to_string();
-    tauri::async_runtime::spawn_blocking(move || {
-        cloud::upsert_device(&cfg, &token, &user_id, &name, Some(&url))
-    })
-    .await
-    .map_err(|e| format!("device registration failed: {e}"))?
-}
-
-/// A human-readable name for this machine, for the device list.
-fn hostname() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "This PC".to_string())
-}
-
-#[tauri::command]
-async fn tunnel_stop(state: State<'_, AppState>, port: Option<u16>) -> Result<(), String> {
-    // Stop advertising before the hostname dies, so a phone is not sent to a
-    // tunnel that no longer answers.
-    let _ = rendezvous::withdraw(&state.db.lock().unwrap());
-    {
-        let mut mgr = state.tunnels.lock().unwrap();
-        match port {
-            Some(p) => mgr.close(p),
-            None => mgr.close_all(),
+    if setting_on("phone_access") || known_phones {
+        if let Err(e) = start_gateway() {
+            eprintln!("[devdeck] phone access: {e}");
         }
+        changed();
     }
-    if let Err(e) = clear_cloud_address(&state).await {
-        eprintln!("[devdeck] tunnel stopped but the account still points at it: {e}");
-    }
-    Ok(())
-}
-
-/// Forget this machine's address in the account.
-///
-/// A quick tunnel gets a new hostname every run, and the phone treats "a URL
-/// was recorded" as "this computer is online". Leaving a dead hostname behind
-/// is what makes it show a computer as online and then fail to reach it.
-async fn clear_cloud_address(state: &State<'_, AppState>) -> Result<(), String> {
-    let (cfg, token, user_id) = {
-        let db = state.db.lock().unwrap();
-        let Some(cfg) = cloud::config(&db) else {
-            return Ok(());
-        };
-        let guard = state.cloud_session.lock().unwrap();
-        let Some(session) = guard.as_ref() else {
-            return Ok(());
-        };
-        (cfg, session.access_token.clone(), session.user_id.clone())
-    };
-    let name = hostname();
-    tauri::async_runtime::spawn_blocking(move || {
-        cloud::upsert_device(&cfg, &token, &user_id, &name, None)
-    })
-    .await
-    .map_err(|e| format!("device update failed: {e}"))?
-}
-
-/// Every live tunnel, as a local-port to public-URL map.
-#[tauri::command]
-fn tunnel_status(state: State<AppState>) -> HashMap<u16, String> {
-    state.tunnels.lock().unwrap().all()
-}
-
-#[derive(serde::Serialize)]
-struct AuthStatus {
-    has_account: bool,
-    username: Option<String>,
-}
-
-/// Whether an account exists, for the desktop Remote panel.
-#[tauri::command]
-fn auth_status(state: State<AppState>) -> AuthStatus {
-    let db = state.db.lock().unwrap();
-    AuthStatus {
-        has_account: auth::has_account(&db),
-        username: auth::username(&db),
+    fresh_account();
+    if setting_on("remote_anywhere") {
+        let _ = remote_up();
     }
 }
 
-/// Create or replace the account used to sign in from a phone.
-///
-/// Hashing is deliberately slow, so this runs off the UI thread.
-#[tauri::command]
-async fn auth_set_account(
-    state: State<'_, AppState>,
-    username: String,
-    password: String,
-) -> Result<(), String> {
-    let db = state.db.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        auth::set_account(&db.lock().unwrap(), &username, &password)
-    })
-    .await
-    .map_err(|e| format!("account task failed: {e}"))?
-}
-
-/// Sign every paired device out.
-#[tauri::command]
-fn auth_revoke_sessions(state: State<AppState>) -> Result<(), String> {
-    auth::revoke_all_sessions(&state.db.lock().unwrap())
-}
-
-/// Per-project visibility, keyed by process key.
-#[tauri::command]
-fn project_visibility(state: State<AppState>) -> HashMap<String, String> {
-    state
-        .db
-        .lock()
-        .unwrap()
-        .projects()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| (p.path, p.visibility))
-        .collect()
-}
-
-/// Mark a project public (viewable without signing in) or private.
-#[tauri::command]
-fn set_project_visibility(
-    state: State<AppState>,
-    project_key: String,
-    public: bool,
-) -> Result<(), String> {
-    let v = if public {
-        auth::Visibility::Public
-    } else {
-        auth::Visibility::Private
-    };
-    auth::set_visibility(&state.db.lock().unwrap(), &project_key, v)
-}
-
-/// Everything the frontend needs, keyed as its old localStorage entries were.
-#[tauri::command]
-fn db_load_state(state: State<AppState>) -> HashMap<String, String> {
-    state.db.lock().unwrap().load_legacy_shape()
-}
-
-/// Persist one frontend key.
-#[tauri::command]
-fn db_save_state(state: State<AppState>, key: String, value: String) -> Result<(), String> {
-    state.db.lock().unwrap().save_legacy_key(&key, &value)
-}
-
-/// Has the one-time localStorage import already run?
-#[tauri::command]
-fn db_is_migrated(state: State<AppState>) -> bool {
-    state.db.lock().unwrap().is_migrated()
-}
-
-/// Import the browser's localStorage contents exactly once.
-///
-/// Returns how many rows were taken in, so the UI can tell the user what moved
-/// rather than silently swallowing their workspaces.
-#[tauri::command]
-fn db_import_legacy(state: State<AppState>, legacy: db::LegacyState) -> Result<usize, String> {
-    state.db.lock().unwrap().import_legacy(&legacy)
-}
-
-/// This installation's rendezvous identity, creating one on first use.
-#[tauri::command]
-fn rendezvous_identity(state: State<AppState>) -> Result<rendezvous::Identity, String> {
-    rendezvous::identity(&state.db.lock().unwrap())
-}
-
-/// Claim a fresh id, abandoning the old one.
-#[tauri::command]
-fn rendezvous_reset(state: State<AppState>) -> Result<rendezvous::Identity, String> {
-    rendezvous::reset(&state.db.lock().unwrap())
-}
-
-/// Point this install at a different rendezvous deployment.
-#[tauri::command]
-fn rendezvous_set_service(state: State<AppState>, url: String) -> Result<(), String> {
-    rendezvous::set_service(&state.db.lock().unwrap(), &url)
-}
-
-#[derive(serde::Serialize)]
-struct CloudStatus {
-    configured: bool,
-    signed_in: bool,
-    email: Option<String>,
-}
-
-/// Whether this build has a cloud project and whether a machine owner is set.
-#[tauri::command]
-fn cloud_status(state: State<AppState>) -> CloudStatus {
-    let db = state.db.lock().unwrap();
-    let session = state.cloud_session.lock().unwrap();
-    CloudStatus {
-        configured: cloud::is_configured(&db),
-        // An owner id alone is not a sign-in. Upgrading from a build that kept
-        // tokens in memory leaves exactly that: a machine claimed by an account
-        // it can no longer act for, showing a signed-in chip while quietly
-        // failing to publish its address. Say signed out, so there is something
-        // to do about it.
-        signed_in: session.is_some() || cloud::stored_refresh(&db).is_some(),
-        // Falls back to the remembered address, so the chip names the account
-        // from the first frame rather than after a round trip - and says
-        // something truthful even if that round trip never finishes.
-        email: session
-            .as_ref()
-            .map(|s: &cloud::CloudSession| s.email.clone())
-            .or_else(|| cloud::stored_email(&db)),
-    }
-}
-
-/// Point this install at a Supabase project.
-#[tauri::command]
-fn cloud_set_config(state: State<AppState>, url: String, anon_key: String) -> Result<(), String> {
-    cloud::set_config(&state.db.lock().unwrap(), &url, &anon_key)
-}
-
-/// Create a cloud account. Network-bound, so it runs off the UI thread.
-#[tauri::command]
-async fn cloud_sign_up(
-    state: State<'_, AppState>,
-    email: String,
-    password: String,
-) -> Result<String, String> {
-    let cfg = {
-        let db = state.db.lock().unwrap();
-        cloud::config(&db).ok_or("No cloud project is configured")?
-    };
-    tauri::async_runtime::spawn_blocking(move || cloud::sign_up(&cfg, &email, &password))
-        .await
-        .map_err(|e| format!("sign-up task failed: {e}"))?
-}
-
-/// Sign in and claim this machine for the account.
-#[tauri::command]
-async fn cloud_sign_in(
-    state: State<'_, AppState>,
-    email: String,
-    password: String,
-) -> Result<String, String> {
-    let cfg = {
-        let db = state.db.lock().unwrap();
-        cloud::config(&db).ok_or("No cloud project is configured")?
-    };
-
-    let session = tauri::async_runtime::spawn_blocking(move || cloud::sign_in(&cfg, &email, &password))
-        .await
-        .map_err(|e| format!("sign-in task failed: {e}"))??;
-
-    // The machine now belongs to this account; the gateway checks presented
-    // tokens against it before minting a local session.
-    {
-        let db = state.db.lock().unwrap();
-        cloud::set_owner(&db, &session.user_id)?;
-        // Without these the sign-in lasts only as long as the process.
-        cloud::save_refresh(&db, &session.refresh_token)?;
-        cloud::save_email(&db, &session.email)?;
-    }
-    let email = session.email.clone();
-    *state.cloud_session.lock().unwrap() = Some(session);
-
-    // The account records where this machine is, and that only happened when a
-    // tunnel was started. Signing in afterwards - which is what every upgrade
-    // from a build that could not remember a session requires - left the
-    // account pointing at an address from a previous run, so the phone listed
-    // the computer and then could not reach it.
-    let existing = {
-        let port = state
-            .gateway
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|gw| gw.info().control_port);
-        port.and_then(|p| state.tunnels.lock().unwrap().existing(p))
-    };
-    if let Some(url) = existing {
-        if let Err(e) = publish_to_cloud(&state, &url).await {
-            eprintln!("[devdeck] signed in, but could not register this machine: {e}");
-        }
-    }
-
-    Ok(email)
-}
-
-/// Forget the cloud account on this machine.
-/// Email a password reset link.
-#[tauri::command]
-async fn cloud_reset_password(state: State<'_, AppState>, email: String) -> Result<String, String> {
-    let cfg = {
-        let db = state.db.lock().unwrap();
-        cloud::config(&db).ok_or("No cloud project is configured")?
-    };
-    tauri::async_runtime::spawn_blocking(move || cloud::request_password_reset(&cfg, &email))
-        .await
-        .map_err(|e| format!("reset task failed: {e}"))?
-}
-
-#[tauri::command]
-fn cloud_sign_out(state: State<AppState>) -> Result<(), String> {
-    *state.cloud_session.lock().unwrap() = None;
-    cloud::clear_owner(&state.db.lock().unwrap())
-}
-
-/// Machines registered to the signed-in account.
-#[tauri::command]
-async fn cloud_devices(state: State<'_, AppState>) -> Result<Vec<cloud::Device>, String> {
-    let (cfg, token) = {
-        let db = state.db.lock().unwrap();
-        let cfg = cloud::config(&db).ok_or("No cloud project is configured")?;
-        let token = state
-            .cloud_session
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|s: &cloud::CloudSession| s.access_token.clone())
-            .ok_or("Sign in to the cloud account first")?;
-        (cfg, token)
-    };
-    tauri::async_runtime::spawn_blocking(move || cloud::list_devices(&cfg, &token))
-        .await
-        .map_err(|e| format!("device lookup failed: {e}"))?
-}
-
-#[derive(serde::Serialize)]
-struct PreviewRow {
-    key: String,
-    name: String,
-    port: u16,
-    url: String,
-    /// "private" or "public".
-    visibility: String,
-}
-
-/// Live previews for the desktop panel, with each project's share setting.
-#[tauri::command]
-fn gateway_previews(state: State<AppState>) -> Vec<PreviewRow> {
-    let guard = state.gateway.lock().unwrap();
-    let Some(gw) = guard.as_ref() else {
-        return Vec::new();
-    };
-
-    let db = state.db.lock().unwrap();
-    gw.preview_list()
-        .into_iter()
-        .map(|(key, port, url)| {
-            // A key is "<path>:<script>"; show the folder name, not the path.
-            let path = key.rsplit_once(':').map(|(p, _)| p).unwrap_or(&key);
-            let name = path
-                .trim_end_matches(['/', '\\'])
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(path)
-                .to_string();
-            let visibility = db.visibility_of(&key);
-            PreviewRow { key, name, port, url, visibility }
-        })
-        .collect()
-}
-
-/// Persist what a scan found so the gateway can offer projects the phone has
-/// never started.
-#[tauri::command]
-fn save_scanned_projects(state: State<AppState>, projects: Vec<ProjectInfo>) -> Result<usize, String> {
-    let rows: Vec<(String, String, HashMap<String, String>)> = projects
-        .into_iter()
-        .map(|p| (p.path, p.project_type, p.scripts))
-        .collect();
-    state.db.lock().unwrap().save_scanned(&rows)
-}
-
-#[tauri::command]
-fn gateway_status(state: State<AppState>) -> gateway::GatewayInfo {
-    match state.gateway.lock().unwrap().as_ref() {
-        Some(gw) => gw.info(),
-        None => gateway::GatewayInfo {
-            running: false,
-            lan_url: None,
-            pair_url: None,
-            control_port: gateway::CONTROL_PORT,
-            token: String::new(),
-        },
-    }
-}
-
-/// Ports of every currently running dev server, keyed by process key.
-#[tauri::command]
-fn get_detected_ports(state: State<AppState>) -> HashMap<String, u16> {
-    state.detected_ports.lock().unwrap().clone()
-}
-
-#[tauri::command]
-fn run_script(
-    app: AppHandle,
-    state: State<AppState>,
-    project_path: String,
-    script_name: String,
-    script_cmd: String,
-) -> Result<(), String> {
-    launch_tracked(&app, &state, &project_path, &script_name, &script_cmd)
-}
-
-/// Spawn a script and wire up its output, tray entry and exit handling.
-///
-/// Extracted from `run_script` so a restart requested from the phone takes the
-/// identical path rather than a parallel copy that can drift.
-fn launch_tracked(
-    app: &AppHandle,
-    state: &AppState,
-    project_path: &str,
-    script_name: &str,
-    script_cmd: &str,
-) -> Result<(), String> {
-    let app = app.clone();
-    let project_path = project_path.to_string();
-    let script_name = script_name.to_string();
-    let script_cmd = script_cmd.to_string();
-    let process_key = format!("{}:{}", project_path, script_name);
-    
-    if state.active_processes.lock().unwrap().contains_key(&process_key) {
-        return Err("Process is already running".to_string());
-    }
-    prepare_command_environment(&script_cmd);
-
-    let mut child = Command::new("cmd")
-        .args(["/C", &script_cmd])
-        .current_dir(&project_path)
-        .apply_cross_platform_flags()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    
-    state.active_processes.lock().unwrap().insert(process_key.clone(), child);
-    let detected_ports = state.detected_ports.clone();
-    state.processes.register(&process_key, &project_path, &script_name, &script_cmd);
-    let _ = app.emit("process-started", serde_json::json!({ "processKey": process_key }));
-    
-    let pk1 = process_key.clone();
-    let app1 = app.clone();
-    let ports1 = detected_ports.clone();
-    let reg1 = state.processes.clone();
-    thread::spawn(move || {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            if let Ok(l) = line {
-                note_detected_port(&app1, &ports1, &pk1, &l);
-                reg1.append(&pk1, "stdout", &l);
-                let _ = app1.emit("process-output", serde_json::json!({ "processKey": pk1, "type": "stdout", "data": format!("{}\n", l) }));
-            }
-        }
-    });
-
-    let pk2 = process_key.clone();
-    let app2 = app.clone();
-    let ports2 = detected_ports.clone();
-    let reg2 = state.processes.clone();
-    thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines() {
-            if let Ok(l) = line {
-                note_detected_port(&app2, &ports2, &pk2, &l);
-                reg2.append(&pk2, "stderr", &l);
-                let _ = app2.emit("process-output", serde_json::json!({ "processKey": pk2, "type": "stderr", "data": format!("{}\n", l) }));
-            }
-        }
-    });
-
-    let pk3 = process_key.clone();
-    let app3 = app.clone();
-    let active_procs = state.active_processes.clone();
-    let ports3 = detected_ports.clone();
-    thread::spawn(move || {
-        loop {
-            thread::sleep(std::time::Duration::from_millis(500));
-            let mut is_running = false;
-            if let Some(child_ref) = active_procs.lock().unwrap().get_mut(&pk3) {
-                if let Ok(Some(_status)) = child_ref.try_wait() {
-                    is_running = false;
-                } else {
-                    is_running = true;
-                }
-            }
-            if !is_running {
-                active_procs.lock().unwrap().remove(&pk3);
-                ports3.lock().unwrap().remove(&pk3);
-                unpublish_preview(&app3, &pk3);
-                let _ = app3.emit("process-closed", serde_json::json!({ "processKey": pk3, "code": 0 }));
-                update_tray_menu(&app3);
-                break;
-            }
-        }
-    });
-
-    update_tray_menu(&app);
-    Ok(())
-}
-
-
-
-/// Stop a process by key, from anywhere (desktop UI or the phone).
-pub(crate) fn halt_process(app: &AppHandle, key: &str) {
-    let state = app.state::<AppState>();
-    let child = state.active_processes.lock().unwrap().remove(key);
-    if let Some(child) = child {
-        let pid = child.id();
-        #[cfg(target_os = "windows")]
-        let _ = Command::new("C:\\Windows\\System32\\taskkill.exe")
-            .args(["/PID", &pid.to_string(), "/F", "/T"])
-            .apply_cross_platform_flags()
-            .output();
-        #[cfg(not(target_os = "windows"))]
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
-    }
-    update_tray_menu(app);
-}
-
-/// Restart a process using the command it was originally started with.
-///
-/// Returns an error rather than guessing when DevDeck has never seen the
-/// process start, since it has no command to repeat.
-pub(crate) fn restart_process(app: &AppHandle, key: &str) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    let (path, script, cmd) = state
-        .processes
-        .command_for(key)
-        .ok_or("DevDeck did not start this process, so it cannot restart it")?;
-
-    halt_process(app, key);
-    // taskkill returns before the child is reaped; give the port a moment to
-    // free or the new server will fail to bind.
-    thread::sleep(std::time::Duration::from_millis(600));
-
-    launch_tracked(app, &state, &path, &script, &cmd)
-}
-
-/// Start one of a project's scripts, from the desktop or the phone.
-///
-/// Looks the command up from the stored scan rather than trusting the caller
-/// to supply one, so the gateway can never be used to run arbitrary shell.
-pub(crate) fn begin_process(app: &AppHandle, key: &str) -> Result<(), String> {
-    let state = app.state::<AppState>();
-
-    if state.active_processes.lock().unwrap().contains_key(key) {
-        return Err("That script is already running".into());
-    }
-
-    let (path, script) = key
-        .rfind(':')
-        .filter(|i| *i > 2)
-        .map(|i| (key[..i].to_string(), key[i + 1..].to_string()))
-        .ok_or("Malformed project key")?;
-
-    let command = {
-        let db = state.db.lock().unwrap();
-        db.project(&path)
-            .ok()
-            .flatten()
-            .and_then(|p| p.scripts.get(&script).cloned())
-            .ok_or("DevDeck does not know that script. Rescan the workspace on your PC.")?
-    };
-
-    launch_tracked(app, &state, &path, &script, &command)
-}
-
-#[tauri::command]
-fn stop_script(app: AppHandle, state: State<AppState>, process_key: String) {
-    if let Some(mut child) = state.active_processes.lock().unwrap().remove(&process_key) {
-        let pid = child.id();
-        let _ = Command::new("C:\\Windows\\System32\\taskkill.exe")
-            .args(["/PID", &pid.to_string(), "/F", "/T"])
-            .apply_cross_platform_flags()
-            .output();
-    }
-    update_tray_menu(&app);
-}
-
-#[tauri::command]
-fn open_external_url(url: String) {
-    let _ = Command::new("explorer")
-        .arg(&url)
-        .spawn();
-}
-
-#[tauri::command]
-async fn select_directory(app: AppHandle) -> Result<Option<String>, String> {
-    let folder = rfd::FileDialog::new()
-        .set_title("Select a Workspace Directory")
-        .pick_folder();
-        
-    if let Some(path) = folder {
-        Ok(Some(path.to_string_lossy().to_string()))
-    } else {
-        Ok(None)
-    }
-}
-
-#[tauri::command]
-fn write_to_stdin(state: State<AppState>, process_key: String, input: String) -> Result<(), String> {
-    let mut processes = state.active_processes.lock().unwrap();
-    if let Some(child) = processes.get_mut(&process_key) {
-        if let Some(stdin) = child.stdin.as_mut() {
-            use std::io::Write;
-            let formatted_input = format!("{}\n", input);
-            stdin.write_all(formatted_input.as_bytes()).map_err(|e| e.to_string())?;
-            return Ok(());
-        }
-    }
-    Err("Process or stdin not found".to_string())
-}
-
-#[tauri::command]
-fn open_in_editor(path: String, tool: String) -> Result<(), String> {
-    let tool_lower = tool.to_lowercase();
-
-    let is_cli_agent = matches!(
-        tool_lower.as_str(),
-        "antigravity" | "agy" | "claude" | "claude-cli" | "aider" | "copilot" | "gemini" | "terminal" | "cmd"
-    );
-
-    #[cfg(target_os = "windows")]
-    {
-        if tool_lower == "explorer" {
-            Command::new("explorer")
-                .arg(&path)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        } else if is_cli_agent {
-            let cli_cmd = match tool_lower.as_str() {
-                "antigravity" | "agy" => "agy",
-                "claude" | "claude-cli" => "claude",
-                "aider" => "aider",
-                "copilot" => "gh copilot",
-                "gemini" => "gemini",
-                _ => "",
-            };
-
-            let title = if cli_cmd.is_empty() {
-                "Terminal".to_string()
-            } else {
-                format!("DevDeck - {}", tool)
-            };
-
-            let cmd_args = if cli_cmd.is_empty() {
-                format!("start \"{}\" cmd /K \"cd /d {}\"", title, path)
-            } else {
-                format!("start \"{}\" cmd /K \"cd /d {} && {}\"", title, path, cli_cmd)
-            };
-
-            Command::new("cmd")
-                .args(["/C", &cmd_args])
-                .apply_cross_platform_flags()
-                .spawn()
-                .map_err(|e| format!("Failed to launch AI agent/terminal: {}", e))?;
-        } else {
-            let cmd_target = match tool_lower.as_str() {
-                "code" => "code",
-                "code-insiders" => "code-insiders",
-                "cursor" => "cursor",
-                "windsurf" => "windsurf",
-                "idea" => "idea",
-                "webstorm" => "webstorm",
-                "pycharm" => "pycharm",
-                "sublime" => "subl",
-                "fleet" => "fleet",
-                "studio" => "studio",
-                "zed" => "zed",
-                _ => &tool,
-            };
-
-            let ps_script = format!(
-                "Start-Process -FilePath '{}' -ArgumentList '\"{}\"' -WindowStyle Hidden",
-                cmd_target,
-                path.replace("'", "''")
-            );
-
-            let status = Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-                .apply_cross_platform_flags()
-                .spawn();
-
-            if let Err(e) = status {
-                return Err(format!("Could not launch {}: {}", tool, e));
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if tool_lower == "explorer" {
-            Command::new("open")
-                .arg(&path)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        } else {
-            let cmd_target = match tool_lower.as_str() {
-                "antigravity" | "agy" => "agy",
-                "claude" | "claude-cli" => "claude",
-                "sublime" => "subl",
-                _ => &tool,
-            };
-            Command::new(cmd_target)
-                .arg(&path)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-}
-
-#[tauri::command]
-fn open_external_terminal(path: String) -> Result<(), String> {
-    Command::new("cmd")
-        .args(["/C", "start", "cmd"])
-        .current_dir(path)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn expand_env_placeholders(raw: &str) -> String {
-    let mut out = String::new();
-    let mut rest = raw;
-    while let Some(start) = rest.find('%') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        match after.find('%') {
-            Some(end) => {
-                let name = &after[..end];
-                match std::env::var(name) {
-                    Ok(val) => out.push_str(&val),
-                    Err(_) => {
-                        out.push('%');
-                        out.push_str(name);
-                        out.push('%');
-                    }
-                }
-                rest = &after[end + 1..];
-            }
-            None => {
-                out.push('%');
-                rest = after;
-                break;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-// Winget writes new PATH entries into the registry. Processes that were already
-// running (like this app) keep the PATH they inherited at launch, which is why a
-// freshly installed tool still looks "missing" until a restart. Read it back.
-#[cfg(target_os = "windows")]
-fn read_registry_path(key: &str) -> Option<String> {
-    let output = Command::new("reg")
-        .args(["query", key, "/v", "Path"])
-        .apply_cross_platform_flags()
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).to_string();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if !trimmed.to_lowercase().starts_with("path") {
+fn look_after() {
+    let mut tick = 0u32;
+    let mut missed = 0u32;
+    loop {
+        std::thread::sleep(Duration::from_secs(3));
+        tick += 1;
+        app().engine.find_quiet_ports();
+        if tick % 20 != 0 || app().leaving.load(Ordering::Acquire) {
             continue;
         }
-        if let Some(idx) = trimmed.find("REG_") {
-            let after_type = &trimmed[idx..];
-            if let Some(gap) = after_type.find(char::is_whitespace) {
-                let value = after_type[gap..].trim();
-                if !value.is_empty() {
-                    return Some(expand_env_placeholders(value));
-                }
-            }
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "windows")]
-fn merge_path_entries(sources: Vec<String>) -> String {
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut merged: Vec<String> = Vec::new();
-    for source in sources {
-        for entry in source.split(';') {
-            let entry = entry.trim().trim_matches('"');
-            if entry.is_empty() {
-                continue;
-            }
-            let key = entry.trim_end_matches('\\').to_lowercase();
-            if key.is_empty() {
-                continue;
-            }
-            if seen.insert(key) {
-                merged.push(entry.to_string());
-            }
-        }
-    }
-    merged.join(";")
-}
-
-#[cfg(target_os = "windows")]
-fn refresh_process_path() {
-    let mut sources: Vec<String> = Vec::new();
-    if let Ok(current) = std::env::var("PATH") {
-        sources.push(current);
-    }
-    if let Some(machine) =
-        read_registry_path("HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
-    {
-        sources.push(machine);
-    }
-    if let Some(user) = read_registry_path("HKCU\\Environment") {
-        sources.push(user);
-    }
-    let merged = merge_path_entries(sources);
-    if !merged.is_empty() {
-        std::env::set_var("PATH", merged);
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn prepend_process_path(dir: &Path) {
-    let dir_str = dir.to_string_lossy().to_string();
-    let current = std::env::var("PATH").unwrap_or_default();
-    let merged = merge_path_entries(vec![dir_str, current]);
-    if !merged.is_empty() {
-        std::env::set_var("PATH", merged);
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn tool_executables(tool: &str) -> Vec<&'static str> {
-    match tool {
-        "php" => vec!["php.exe"],
-        "composer" => vec!["composer.bat", "composer.exe", "composer.cmd"],
-        "mysql" => vec!["mysql.exe"],
-        "node" => vec!["node.exe"],
-        "npm" => vec!["npm.cmd", "npm.exe"],
-        "python" => vec!["python.exe"],
-        "git" => vec!["git.exe"],
-        "docker" => vec!["docker.exe"],
-        _ => vec![],
-    }
-}
-
-// Directories that commonly hold these tools but are not always on PATH.
-// XAMPP, Laragon and Herd all ship PHP without exporting it.
-#[cfg(target_os = "windows")]
-fn candidate_tool_dirs(tool: &str) -> Vec<PathBuf> {
-    let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let roaming = std::env::var("APPDATA").unwrap_or_default();
-    let program_files =
-        std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".to_string());
-    let mut dirs: Vec<PathBuf> = Vec::new();
-
-    if !local.is_empty() {
-        // Winget portable packages land here; PHP ships as a portable zip.
-        dirs.push(Path::new(&local).join("Microsoft\\WinGet\\Links"));
-        dirs.push(Path::new(&local).join("Microsoft\\WinGet\\Packages"));
-    }
-
-    match tool {
-        "php" => {
-            dirs.push(PathBuf::from("C:\\xampp\\php"));
-            dirs.push(PathBuf::from("C:\\laragon\\bin\\php"));
-            dirs.push(PathBuf::from("C:\\tools\\php"));
-            dirs.push(PathBuf::from("C:\\php"));
-            dirs.push(PathBuf::from("C:\\wamp64\\bin\\php"));
-            if !local.is_empty() {
-                dirs.push(Path::new(&local).join("Herd\\bin"));
-                dirs.push(Path::new(&local).join("Programs\\Herd\\resources\\bin"));
-            }
-        }
-        "composer" => {
-            dirs.push(PathBuf::from("C:\\xampp"));
-            dirs.push(PathBuf::from("C:\\ProgramData\\ComposerSetup\\bin"));
-            dirs.push(PathBuf::from("C:\\laragon\\bin\\composer"));
-            if !roaming.is_empty() {
-                dirs.push(Path::new(&roaming).join("Composer\\vendor\\bin"));
-            }
-            if !local.is_empty() {
-                dirs.push(Path::new(&local).join("Herd\\bin"));
-            }
-        }
-        "mysql" => {
-            dirs.push(PathBuf::from("C:\\xampp\\mysql\\bin"));
-            dirs.push(PathBuf::from("C:\\laragon\\bin\\mysql"));
-            dirs.push(Path::new(&program_files).join("MySQL"));
-        }
-        "node" | "npm" => {
-            dirs.push(Path::new(&program_files).join("nodejs"));
-            if !roaming.is_empty() {
-                dirs.push(Path::new(&roaming).join("npm"));
-            }
-        }
-        _ => {}
-    }
-    dirs
-}
-
-// Looks for the executable directly in `dir`, then one level down (Laragon,
-// Winget package folders and MySQL all nest a versioned directory), plus the
-// `bin` subfolder of each of those.
-#[cfg(target_os = "windows")]
-fn find_executable_dir(dir: &Path, executables: &[&str]) -> Option<PathBuf> {
-    if !dir.is_dir() {
-        return None;
-    }
-    let direct_hit = |candidate: &Path| -> Option<PathBuf> {
-        for exe in executables {
-            if candidate.join(exe).is_file() {
-                return Some(candidate.to_path_buf());
-            }
-        }
-        None
-    };
-
-    if let Some(found) = direct_hit(dir) {
-        return Some(found);
-    }
-    if let Some(found) = direct_hit(&dir.join("bin")) {
-        return Some(found);
-    }
-
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let child = entry.path();
-        if !child.is_dir() {
+        // Once a minute: keep the sign-in alive and the address true.
+        fresh_account();
+        if !setting_on("remote_anywhere") {
             continue;
         }
-        if let Some(found) = direct_hit(&child) {
-            return Some(found);
-        }
-        if let Some(found) = direct_hit(&child.join("bin")) {
-            return Some(found);
-        }
-        // Winget nests one more level: Packages/<id>/<extracted-folder>/php.exe
-        if let Ok(grandchildren) = fs::read_dir(&child) {
-            for grandchild in grandchildren.flatten() {
-                let path = grandchild.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                if let Some(found) = direct_hit(&path) {
-                    return Some(found);
-                }
-                if let Some(found) = direct_hit(&path.join("bin")) {
-                    return Some(found);
-                }
+        let port = app().gateway.lock().unwrap().as_ref().map(|g| g.info().port);
+        let url = port.and_then(|p| app().tunnels.existing(p));
+        missed = if url.as_deref().is_some_and(tunnel::answers) { 0 } else { missed + 1 };
+        // Twice, so one lost request does not change the address.
+        if url.is_none() || missed >= 2 {
+            missed = 0;
+            if let Some(p) = port {
+                app().tunnels.close(p);
             }
+            let _ = remote_up();
         }
     }
-    None
-}
-
-#[cfg(target_os = "windows")]
-fn tool_on_path(tool: &str) -> bool {
-    Command::new("where.exe")
-        .arg(tool)
-        .apply_cross_platform_flags()
-        .output()
-        .map(|out| out.status.success())
-        .unwrap_or(false)
-}
-
-// True when the tool can actually be launched by `run_script`. As a side effect
-// it repairs this process's PATH so the spawned `cmd /C ...` inherits it.
-#[cfg(target_os = "windows")]
-fn ensure_tool_available(tool: &str) -> bool {
-    if tool_on_path(tool) {
-        return true;
-    }
-    refresh_process_path();
-    if tool_on_path(tool) {
-        return true;
-    }
-    let executables = tool_executables(tool);
-    if executables.is_empty() {
-        return false;
-    }
-    for dir in candidate_tool_dirs(tool) {
-        if let Some(found) = find_executable_dir(&dir, &executables) {
-            prepend_process_path(&found);
-            return true;
-        }
-    }
-    false
-}
-
-// winget.exe is an App Execution Alias, so it is not always resolvable by name
-// from a GUI process.
-#[cfg(target_os = "windows")]
-fn winget_path() -> Option<PathBuf> {
-    if let Ok(out) = Command::new("where.exe")
-        .arg("winget.exe")
-        .apply_cross_platform_flags()
-        .output()
-    {
-        if out.status.success() {
-            if let Some(first) = String::from_utf8_lossy(&out.stdout).lines().next() {
-                let path = PathBuf::from(first.trim());
-                if path.is_file() {
-                    return Some(path);
-                }
-            }
-        }
-    }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let alias = Path::new(&local).join("Microsoft\\WindowsApps\\winget.exe");
-        if alias.is_file() {
-            return Some(alias);
-        }
-    }
-    if let Ok(program_files) = std::env::var("ProgramFiles") {
-        if let Ok(entries) = fs::read_dir(Path::new(&program_files).join("WindowsApps")) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_lowercase();
-                if name.starts_with("microsoft.desktopappinstaller_") {
-                    let candidate = entry.path().join("winget.exe");
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-#[cfg(target_os = "windows")]
-fn tidy_winget_output(raw: &str) -> String {
-    let cleaned: Vec<String> = raw
-        .lines()
-        .map(|line| {
-            line.chars()
-                .filter(|c| !c.is_control() && !('\u{2500}'..='\u{259F}').contains(c))
-                .collect::<String>()
-                .trim()
-                .to_string()
-        })
-        .filter(|line| !line.is_empty())
-        .collect();
-    if cleaned.len() > 12 {
-        cleaned[cleaned.len() - 12..].join("\n")
-    } else {
-        cleaned.join("\n")
-    }
-}
-
-#[cfg(target_os = "windows")]
-struct WingetFailure {
-    message: String,
-    cancelled: bool,
-}
-
-#[cfg(target_os = "windows")]
-fn run_winget_install(winget: &Path, id: &str) -> Result<(), WingetFailure> {
-    let output = Command::new(winget)
-        .args([
-            "install",
-            "--id",
-            id,
-            "-e",
-            "--source",
-            "winget",
-            "--silent",
-            "--disable-interactivity",
-            "--accept-source-agreements",
-            "--accept-package-agreements",
-        ])
-        .apply_cross_platform_flags()
-        .output();
-
-    let output = match output {
-        Ok(out) => out,
-        Err(e) => {
-            return Err(WingetFailure {
-                message: format!("could not start winget ({})", e),
-                cancelled: false,
-            })
-        }
-    };
-
-    let mut combined = tidy_winget_output(&String::from_utf8_lossy(&output.stdout));
-    let stderr = tidy_winget_output(&String::from_utf8_lossy(&output.stderr));
-    if !stderr.is_empty() {
-        if !combined.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(&stderr);
-    }
-
-    if output.status.success() {
-        return Ok(());
-    }
-
-    let lowered = combined.to_lowercase();
-    // Winget reports an already-present package with a failure exit code.
-    if lowered.contains("already installed") || lowered.contains("no applicable upgrade") {
-        return Ok(());
-    }
-
-    let code = output.status.code().unwrap_or(-1);
-    let cancelled = lowered.contains("cancelled")
-        || lowered.contains("canceled")
-        || lowered.contains("elevation")
-        || lowered.contains("administrator");
-
-    let detail = if combined.is_empty() {
-        String::new()
-    } else {
-        format!("\n{}", combined)
-    };
-
-    Err(WingetFailure {
-        message: format!("winget exited with 0x{:08X}{}", code as u32, detail),
-        cancelled,
-    })
-}
-
-#[cfg(target_os = "windows")]
-fn winget_candidates(tool: &str) -> Option<&'static [&'static str]> {
-    match tool {
-        "php" => Some(&[
-            "PHP.PHP.8.4",
-            "PHP.PHP.8.3",
-            "PHP.PHP.8.2",
-            "ApacheFriends.Xampp.8.2",
-        ]),
-        "composer" => Some(&["ApacheFriends.Xampp.8.2", "BeyondCode.Herd"]),
-        "mysql" => Some(&["Oracle.MySQL", "ApacheFriends.Xampp.8.2"]),
-        "node" | "npm" => Some(&["OpenJS.NodeJS"]),
-        "python" => Some(&["Python.Python.3.12", "Python.Python.3.11"]),
-        "docker" => Some(&["Docker.DockerDesktop"]),
-        "git" => Some(&["Git.Git"]),
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn install_dependency_blocking(tool: String) -> Result<String, String> {
-    let tool_lower = tool.trim().to_lowercase();
-
-    if ensure_tool_available(&tool_lower) {
-        return Ok(format!(
-            "{} was already installed and is now available.",
-            tool_lower
-        ));
-    }
-
-    let candidates = winget_candidates(&tool_lower)
-        .ok_or_else(|| format!("No automatic Winget installer is configured for '{}'.", tool))?;
-
-    let winget = winget_path().ok_or_else(|| {
-        "Windows Package Manager (winget) was not found. Install \"App Installer\" from the Microsoft Store, then try again."
-            .to_string()
-    })?;
-
-    // The portable PHP build links against the VC++ runtime; without it php.exe
-    // installs fine but refuses to start.
-    if tool_lower == "php" {
-        let _ = run_winget_install(&winget, "Microsoft.VCRedist.2015+.x64");
-    }
-
-    let mut failures: Vec<String> = Vec::new();
-    for &id in candidates {
-        match run_winget_install(&winget, id) {
-            Ok(()) => {
-                if ensure_tool_available(&tool_lower) {
-                    return Ok(format!("Installed {} via Winget ({}).", tool_lower, id));
-                }
-                failures.push(format!(
-                    "{}: installed, but no '{}' executable was found afterwards",
-                    id, tool_lower
-                ));
-            }
-            Err(failure) => {
-                failures.push(format!("{}: {}", id, failure.message));
-                if failure.cancelled {
-                    break;
-                }
-            }
-        }
-    }
-
-    Err(format!(
-        "Could not auto-install {}.\n\n{}",
-        tool_lower,
-        failures.join("\n\n")
-    ))
-}
-
-#[tauri::command]
-fn check_system_dependency(tool: String) -> Result<bool, String> {
-    let tool_clean = tool.trim().to_lowercase();
-    #[cfg(target_os = "windows")]
-    {
-        Ok(ensure_tool_available(&tool_clean))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let output = Command::new("which").arg(&tool_clean).output();
-        if let Ok(out) = output {
-            return Ok(out.status.success());
-        }
-        Ok(false)
-    }
-}
-
-#[tauri::command]
-async fn auto_install_dependency(tool: String) -> Result<String, String> {
-    #[cfg(target_os = "windows")]
-    {
-        // winget downloads can take minutes; keep them off the UI thread.
-        tauri::async_runtime::spawn_blocking(move || install_dependency_blocking(tool))
-            .await
-            .map_err(|e| format!("Installer task failed to run: {}", e))?
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = tool;
-        Err("Auto-installer currently supports Windows via Winget.".to_string())
-    }
-}
-
-#[tauri::command]
-fn auto_setup_database(project_path: String) -> Result<String, String> {
-    let path = Path::new(&project_path);
-    let mut actions = Vec::new();
-
-    // 1. Check .env vs .env.example
-    let env_file = path.join(".env");
-    let env_example = path.join(".env.example");
-    if !env_file.exists() && env_example.exists() {
-        if let Ok(_) = fs::copy(&env_example, &env_file) {
-            actions.push("Copied .env.example to .env".to_string());
-        }
-    }
-
-    // 2. Read .env content if exists
-    let mut db_type = String::new();
-    if env_file.exists() {
-        if let Ok(content) = fs::read_to_string(&env_file) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("DB_CONNECTION=") {
-                    db_type = trimmed.trim_start_matches("DB_CONNECTION=").trim_matches('"').trim_matches('\'').to_string();
-                }
-            }
-        }
-    }
-
-    // 3. Handle SQLite auto-creation
-    if db_type == "sqlite" || path.join("database").join("database.sqlite").exists() || path.join("database.sqlite").exists() {
-        let db_dir = path.join("database");
-        if !db_dir.exists() {
-            let _ = fs::create_dir_all(&db_dir);
-        }
-        let sqlite_file = db_dir.join("database.sqlite");
-        if !sqlite_file.exists() {
-            if let Ok(_) = fs::File::create(&sqlite_file) {
-                actions.push("Created database/database.sqlite".to_string());
-            }
-        }
-    }
-
-    // 4. Handle MySQL / Docker Compose check
-    let has_docker = path.join("docker-compose.yml").exists() || path.join("docker-compose.yaml").exists();
-    if db_type == "mysql" {
-        if has_docker {
-            actions.push("MySQL database configured via Docker Compose".to_string());
-        } else {
-            actions.push("MySQL database connection configured in .env".to_string());
-        }
-    }
-
-    if actions.is_empty() {
-        Ok("Database configuration verified.".to_string())
-    } else {
-        Ok(actions.join("\n"))
-    }
-}
-
-#[tauri::command]
-fn log_error(err: String) {
-    eprintln!("[FRONTEND ERROR] {}", err);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }))
+    if website::asked() {
+        return website::serve();
+    }
+    let db = Arc::new(Mutex::new(db::Db::open().expect("could not open the DevDeck database")));
+    let engine = Engine::new(db.clone(), Arc::new(on_notice));
+    let _ = APP.set(App {
+        db,
+        engine,
+        gateway: Mutex::default(),
+        gateway_error: Mutex::default(),
+        tunnels: tunnel::Tunnels::default(),
+        account: Mutex::default(),
+        renewing: Mutex::default(),
+        remote: Mutex::new(Remote { state: "off", ..Default::default() }),
+        openers: Mutex::default(),
+        watching: Mutex::default(),
+        tray: Mutex::default(),
+        leaving: AtomicBool::new(false),
+    });
+
+    let mut builder = tauri::Builder::default();
+    // A development build with its own data is a different app, and must not
+    // hand over to the installed one.
+    if std::env::var_os("DEVDECK_DATA_DIR").is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|_, _, _| show_window()));
+    }
+    builder
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState {
-            active_processes: Arc::new(Mutex::new(HashMap::new())),
-            detected_ports: Arc::new(Mutex::new(HashMap::new())),
-            gateway: Arc::new(Mutex::new(None)),
-            tunnels: Arc::new(Mutex::new(tunnel::TunnelManager::default())),
-            db: Arc::new(Mutex::new(
-                db::Db::open().expect("could not open the DevDeck database"),
-            )),
-            processes: processes::Registry::default(),
-            cloud_session: Arc::new(Mutex::new(None)),
-        })
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
-            // Put the signed-in account back, off the startup path: it is a
-            // network round trip, and the window should not wait on it. Until
-            // it lands the account chip simply shows nothing new.
-            {
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    let state = handle.state::<AppState>();
-                    let Some((cfg, token)) = ({
-                        let db = state.db.lock().unwrap();
-                        cloud::config(&db).zip(cloud::stored_refresh(&db))
-                    }) else {
-                        return;
-                    };
-                    match cloud::refresh(&cfg, &token) {
-                        Ok(session) => {
-                            let db = state.db.lock().unwrap();
-                            // Rotated on every use, so the new one has to replace it.
-                            let _ = cloud::save_refresh(&db, &session.refresh_token);
-                            let _ = cloud::save_email(&db, &session.email);
-                            let _ = cloud::set_owner(&db, &session.user_id);
-                            drop(db);
-                            *state.cloud_session.lock().unwrap() = Some(session);
-                        }
-                        Err(e) => {
-                            // A refused token means the account really is signed
-                            // out - leaving the owner id behind would keep the UI
-                            // claiming otherwise forever.
-                            eprintln!("[devdeck] stored sign-in could not be restored: {e}");
-                            let db = state.db.lock().unwrap();
-                            let _ = cloud::clear_owner(&db);
+            let _ = HANDLE.set(app.handle().clone());
+            use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+            let mut tray = TrayIconBuilder::with_id("main")
+                .show_menu_on_left_click(cfg!(target_os = "macos"))
+                .on_menu_event(|h, e| on_menu(h, e.id.as_ref()))
+                .on_tray_icon_event(|_, e| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                        if !cfg!(target_os = "macos") {
+                            show_window();
                         }
                     }
                 });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
             }
+            tray.build(app)?;
+            build_tray(app.handle(), &[])?;
+            apply_theme();
 
-            let _tray = tauri::tray::TrayIconBuilder::with_id("main")
-                .icon(app.default_window_icon().unwrap().clone())
-                .show_menu_on_left_click(true)
-                .on_menu_event(|app, event| {
-                    let id = event.id.as_ref();
-                    match id {
-                        "show" => {
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                            }
-                        }
-                        "stop_all" => {
-                            let state = app.state::<AppState>();
-                            let mut processes = state.active_processes.lock().unwrap();
-                            for (_, child) in processes.iter_mut() {
-                                let pid = child.id();
-                                let _ = std::process::Command::new("C:\\Windows\\System32\\taskkill.exe")
-                                    .args(["/PID", &pid.to_string(), "/F", "/T"])
-                                    .apply_cross_platform_flags()
-                                    .output();
-                            }
-                            processes.clear();
-                            update_tray_menu(app);
-                        }
-                        "quit" => {
-                            let state = app.state::<AppState>();
-                            let mut processes = state.active_processes.lock().unwrap();
-                            for (_, child) in processes.iter_mut() {
-                                let pid = child.id();
-                                let _ = std::process::Command::new("C:\\Windows\\System32\\taskkill.exe")
-                                    .args(["/PID", &pid.to_string(), "/F", "/T"])
-                                    .apply_cross_platform_flags()
-                                    .output();
-                            }
-                            std::process::exit(0);
-                        }
-                        _ => {
-                            if id.starts_with("stop_") {
-                                let key = id.trim_start_matches("stop_");
-                                let state = app.state::<AppState>();
-                                if let Some(mut child) = state.active_processes.lock().unwrap().remove(key) {
-                                    let pid = child.id();
-                                    let _ = std::process::Command::new("C:\\Windows\\System32\\taskkill.exe")
-                                        .args(["/PID", &pid.to_string(), "/F", "/T"])
-                                        .apply_cross_platform_flags()
-                                        .output();
-                                }
-                                update_tray_menu(app);
-                            }
-                        }
-                    }
-                })
-                .build(app)?;
-            
-            update_tray_menu(app.handle());
+            std::thread::spawn(restore);
+            std::thread::spawn(look_after);
+            // The window opens once it has something to show. If its page
+            // never says so, an empty window still beats no window.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(4));
+                let hidden = HANDLE
+                    .get()
+                    .and_then(|h| h.get_webview_window("main"))
+                    .is_some_and(|w| !w.is_visible().unwrap_or(true));
+                if hidden && !std::env::args().any(|a| a == "--hidden") {
+                    show_window();
+                }
+            });
             Ok(())
         })
-        .on_window_event(|window, event| match event {
-            tauri::WindowEvent::CloseRequested { api, .. } => {
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if setting_on("close_quits") {
+                    window.app_handle().exit(0);
+                    return;
+                }
                 api.prevent_close();
                 let _ = window.hide();
+                // Once, or closing the window looks like quitting.
+                if !setting_on("tray_told") {
+                    let _ = save("tray_told", "1");
+                    notify_if_away("DevDeck is still here", "It keeps your projects running from the tray. Quit it there.");
+                }
             }
-            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
-            scan_projects, get_node_processes, kill_process, run_script, get_detected_ports, gateway_start, gateway_stop, gateway_status, gateway_pair_qr, gateway_previews, save_scanned_projects, tunnel_available, tunnel_install, tunnel_start, tunnel_share_project, gateway_share_link, tunnel_stop, tunnel_status, auth_status, auth_set_account, auth_revoke_sessions, project_visibility, set_project_visibility, db_load_state, db_save_state, db_is_migrated, db_import_legacy, rendezvous_identity, rendezvous_reset, rendezvous_set_service, cloud_status, cloud_set_config, cloud_sign_up, cloud_sign_in, cloud_sign_out, cloud_devices, cloud_reset_password, run_custom_command, stop_script, open_external_url, select_directory, write_to_stdin, open_external_terminal, open_in_editor, check_system_dependency, auto_install_dependency, auto_setup_database, log_error
+            app_state, ready, start_project, stop_project, start_script, stop_script, restart_script, run_command,
+            send_input, stop_everything, watch_log, clear_log, fix_problem, dismiss_problem, project_checks, fix_check,
+            resume, update_project, pick_workspace, add_workspace, remove_workspace, rescan, refresh_git, import_legacy,
+            list_ports, free_port, open_with, open_url, set_setting, set_phone_access, pairing_qr, disconnect_phones,
+            set_remote_access, remote_ready, install_remote, share_project, unshare_project, sign_in, sign_up,
+            reset_password, sign_out, quit
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building the DevDeck window")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                shut_down();
+            }
+        });
 }

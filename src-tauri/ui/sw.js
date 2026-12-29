@@ -1,4 +1,4 @@
-/* DevDeck Remote service worker.
+/* DevDeck's service worker, for the page on the phone.
  *
  * Exists mainly to make the app installable, but it also keeps the shell usable
  * when the PC goes to sleep: the UI still opens and explains it is offline
@@ -8,8 +8,8 @@
  * other ports and must never be served stale, and /api/previews is live state.
  */
 
-const SHELL = 'devdeck-shell-v1';
-const ASSETS = ['/', '/manifest.webmanifest', '/icon-256.png', '/icon-512.png'];
+const SHELL = 'devdeck-shell-v2';
+const ASSETS = ['/', '/app.js', '/net.js', '/dom.js', '/ansi.js', '/app.css', '/geist.woff2', '/manifest.webmanifest', '/icon-256.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -35,25 +35,16 @@ self.addEventListener('fetch', (event) => {
   // Only ever handle our own origin; previews are proxied on other ports.
   if (url.origin !== self.location.origin) return;
 
-  // Live state must not be cached, but a failure should be a clean JSON empty
-  // list so the UI renders its "can't reach DevDeck" state instead of throwing.
-  if (url.pathname.startsWith('/api/')) {
-    event.respondWith(
-      fetch(request).catch(
-        () =>
-          new Response('[]', {
-            status: 503,
-            headers: { 'Content-Type': 'application/json' },
-          })
-      )
-    );
-    return;
-  }
+  // Live state is never kept, and the page itself knows what to say when it
+  // does not arrive.
+  if (url.pathname.startsWith('/api/')) return;
 
   // Shell: network first so a DevDeck update lands immediately, cache as backup.
   event.respondWith(
     fetch(request)
       .then((res) => {
+        // A pairing address signs in; it is not a page to keep.
+        if (!res.ok || res.redirected || url.search) return res;
         const copy = res.clone();
         caches.open(SHELL).then((c) => c.put(request, copy)).catch(() => {});
         return res;

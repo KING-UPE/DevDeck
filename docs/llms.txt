@@ -1,0 +1,16 @@
+# DevDeck
+
+> DevDeck is a free, open-source app for Windows, macOS and Linux that finds the projects on your computer, starts them with one button, explains why one did not start and offers the fix. A phone can start, stop and open the same projects. It was designed and built by Upendra Dasanayaka (KING-UPE), a software engineer from Sri Lanka.
+
+## Pages
+
+- [Home](https://king-upe.github.io/DevDeck/): what DevDeck does, how it works and common questions
+- [Download](https://king-upe.github.io/DevDeck/download.html): Windows, macOS, Linux and Android
+- [Help](https://king-upe.github.io/DevDeck/help.html): projects, ports, phone, sharing and keyboard shortcuts
+- [Developer](https://king-upe.github.io/DevDeck/about.html): why DevDeck exists and who makes it
+
+## Links
+
+- Source code: https://github.com/KING-UPE/DevDeck
+- Portfolio: https://upendradasanayaka.com/
+- Email: upendra.dasanayaka.dev@gmail.com

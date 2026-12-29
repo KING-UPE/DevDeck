@@ -1,118 +1,97 @@
 <#
-    Builds the DevDeck Remote APK.
+    Builds the Android app on Windows.
 
-    RUN THIS AS ADMINISTRATOR the first time.
+        cd mobile
+        .\build-apk.ps1              # for a phone
+        .\build-apk.ps1 -Emulator    # for the emulator on this computer
 
-    Why: Tauri links the compiled Rust library into the Android project with a
-    symbolic link, and Windows only lets a non-administrator create those once
-    Developer Mode is on. Everything else in the build works without elevation,
-    so after the first successful run you can use a normal terminal.
-
-    Right-click PowerShell -> Run as administrator, then:
-        cd D:\ME\DevDeck\mobile
-        .\build-apk.ps1
+    No administrator needed. Tauri puts the compiled library into the Android
+    project with a symbolic link, which Windows only allows with Developer
+    Mode on. This script copies the library instead and lets Gradle do the
+    rest, so no Windows setting has to change.
 #>
+param([switch]$Emulator)
 
 $ErrorActionPreference = 'Stop'
 
 function Step($text) { Write-Host "`n==> $text" -ForegroundColor Cyan }
 function Ok($text)   { Write-Host "    $text" -ForegroundColor Green }
-function Warn($text) { Write-Host "    $text" -ForegroundColor Yellow }
 
 # ---------------------------------------------------------------- toolchain
-Step 'Checking the Android toolchain'
+Step 'Checking the Android tools'
 
 $sdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
-if (-not (Test-Path $sdk)) { throw "Android SDK not found at $sdk" }
+if (-not (Test-Path $sdk)) { throw "The Android SDK is not at $sdk. Install Android Studio, or the command line tools." }
 
 $ndk = Get-ChildItem (Join-Path $sdk 'ndk') -Directory -ErrorAction SilentlyContinue |
-       Sort-Object Name -Descending | Select-Object -First 1
-if (-not $ndk) { throw "No NDK under $sdk\ndk. Install one with sdkmanager." }
+       Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+if (-not $ndk) { throw "There is no NDK in $sdk\ndk. Add one in Android Studio: SDK Manager, SDK Tools, NDK." }
 
+$jdk = @($env:JAVA_HOME, "$env:ProgramFiles\Android\Android Studio\jbr") +
+       @(Get-ChildItem "$env:ProgramFiles\Java" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object FullName) |
+       Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin\javac.exe')) } | Select-Object -First 1
+if (-not $jdk) { throw 'No Java was found. Android Studio brings its own, or install JDK 17 or newer.' }
+
+$env:JAVA_HOME        = $jdk
 $env:ANDROID_HOME     = $sdk
 $env:ANDROID_SDK_ROOT = $sdk
 $env:NDK_HOME         = $ndk.FullName
 $env:ANDROID_NDK_ROOT = $ndk.FullName
+# Crates with C code look for the NDK's clang by name.
+$env:PATH = "$(Join-Path $ndk.FullName 'toolchains\llvm\prebuilt\windows-x86_64\bin');$env:PATH"
 
-# The NDK's clang builds the native dependencies; without it on PATH, crates
-# with C code (ring, via rustls) fail with "failed to find tool clang.exe".
-$toolchain = Join-Path $ndk.FullName 'toolchains\llvm\prebuilt\windows-x86_64\bin'
-if (-not (Test-Path $toolchain)) { throw "NDK toolchain missing at $toolchain" }
-$env:PATH = "$toolchain;$env:PATH"
+Ok "SDK   $sdk"
+Ok "NDK   $($ndk.Name)"
+Ok "Java  $jdk"
 
-Ok "SDK  $sdk"
-Ok "NDK  $($ndk.Name)"
+$arch = if ($Emulator) { @{ tauri = 'x86_64'; rust = 'x86_64-linux-android'; abi = 'x86_64'; task = 'X86_64' } }
+        else           { @{ tauri = 'aarch64'; rust = 'aarch64-linux-android'; abi = 'arm64-v8a'; task = 'Arm64' } }
 
-# ------------------------------------------------------------ developer mode
-Step 'Checking Developer Mode (needed for symbolic links)'
+if ((rustup target list --installed) -notcontains $arch.rust) { rustup target add $arch.rust }
 
-$key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock'
-$allowed = $false
-if (Test-Path $key) {
-    $allowed = (Get-ItemProperty $key -Name AllowDevelopmentWithoutDevLicense -ErrorAction SilentlyContinue).AllowDevelopmentWithoutDevLicense -eq 1
-}
-
-if ($allowed) {
-    Ok 'already on'
-} else {
-    $elevated = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()
-                ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if (-not $elevated) {
-        throw @"
-Developer Mode is off and turning it on needs administrator.
-
-Re-run this script from an elevated PowerShell, or flip the switch by hand:
-  Settings -> System -> For developers -> Developer Mode
-"@
-    }
-    New-Item -Path $key -Force | Out-Null
-    New-ItemProperty -Path $key -Name AllowDevelopmentWithoutDevLicense `
-                     -PropertyType DWord -Value 1 -Force | Out-Null
-    Ok 'enabled'
-}
-
-# ------------------------------------------------------------- rust targets
-Step 'Checking Rust Android targets'
-$targets = (rustup target list --installed) -split "`r?`n"
-foreach ($t in 'aarch64-linux-android', 'armv7-linux-androideabi', 'i686-linux-android', 'x86_64-linux-android') {
-    if ($targets -notcontains $t) {
-        Warn "adding $t"
-        rustup target add $t | Out-Null
-    }
-}
-Ok 'present'
-
-# --------------------------------------------------------------------- build
+# ------------------------------------------------------------------ project
 Set-Location $PSScriptRoot
 
 if (-not (Test-Path 'node_modules')) {
-    Step 'Installing npm dependencies'
-    npm install | Out-Null
+    Step 'Installing packages'
+    npm install
 }
-
 if (-not (Test-Path 'src-tauri\gen\android')) {
-    Step 'Generating the Android project'
+    Step 'Making the Android project'
     npx tauri android init
 }
+node prepare-android.mjs
+if ($LASTEXITCODE) { throw 'The Android project could not be prepared.' }
 
-Step 'Building the APK (several minutes on a cold cache)'
-npx tauri android build --apk --debug
+# -------------------------------------------------------------------- build
+Step 'Compiling the app (several minutes the first time)'
+$library = "src-tauri\target\$($arch.rust)\debug\libdevdeck_remote_lib.so"
+$before = if (Test-Path $library) { (Get-Item $library).LastWriteTime } else { [datetime]::MinValue }
+# Without Developer Mode this stops at the link, after the library is made.
+$ErrorActionPreference = 'Continue'
+npx tauri android build --apk --debug --target $arch.tauri
+$linked = $LASTEXITCODE -eq 0
+$ErrorActionPreference = 'Stop'
 
-# --------------------------------------------------------------------- result
-Step 'Result'
-$apks = Get-ChildItem 'src-tauri\gen\android\app\build\outputs\apk' -Recurse -Filter *.apk -ErrorAction SilentlyContinue
-if (-not $apks) { throw 'The build reported success but produced no APK.' }
-
-foreach ($a in $apks) {
-    Ok ("{0}  ({1:N1} MB)" -f $a.FullName, ($a.Length / 1MB))
+if (-not $linked) {
+    if (-not (Test-Path $library) -or (Get-Item $library).LastWriteTime -lt $before) { throw 'The library did not compile. The reason is above.' }
+    Step 'Packing it'
+    $to = "src-tauri\gen\android\app\src\main\jniLibs\$($arch.abi)"
+    New-Item -ItemType Directory -Force $to | Out-Null
+    Copy-Item $library $to -Force
+    Push-Location 'src-tauri\gen\android'
+    # Nothing of Gradle's is left running afterwards.
+    .\gradlew.bat "assemble$($arch.task)Debug" -x "rustBuild$($arch.task)Debug" --no-daemon "-Pkotlin.compiler.execution.strategy=in-process" --console=plain -q
+    $failed = $LASTEXITCODE
+    Pop-Location
+    if ($failed) { throw 'Gradle could not pack the app. The reason is above.' }
 }
 
-Write-Host @"
-
-Install it on a phone with either:
-  adb install -r "<the .apk above>"
-or copy the file to the phone and open it (allow install from unknown sources).
-
-This is a debug-signed build: fine for testing, not for the Play Store or for
-handing to other people. A public release needs its own signing key.
-"@ -ForegroundColor Gray
+# ------------------------------------------------------------------- result
+Step 'Done'
+$apk = Get-ChildItem 'src-tauri\gen\android\app\build\outputs\apk' -Recurse -Filter *.apk |
+       Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $apk) { throw 'The build finished but made no APK.' }
+Ok ("{0}  ({1:N1} MB)" -f $apk.FullName, ($apk.Length / 1MB))
+Write-Host "`nPut it on a connected phone with:  adb install -r `"$($apk.FullName)`"" -ForegroundColor Gray
+Write-Host 'This build is signed for testing only.' -ForegroundColor Gray

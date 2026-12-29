@@ -1,59 +1,89 @@
 <div align="center">
-  <img src="src/assets/logo.png" alt="DevDeck Logo" width="128" />
+  <img src="src/assets/logo.png" alt="DevDeck logo" width="96" />
   <h1>DevDeck</h1>
-  <p>Your beautiful, centralized workspace and terminal manager.</p>
+  <p><strong>Press Start. It runs, or it tells you why.</strong></p>
   <p>
-    <a href="https://king-upe.github.io/DevDeck/"><strong>Website</strong></a> &middot;
-    <a href="https://king-upe.github.io/DevDeck/download.html">Download</a> &middot;
-    <a href="https://king-upe.github.io/DevDeck/help.html">Documentation</a>
+    <a href="https://king-upe.github.io/DevDeck/">Website</a> ·
+    <a href="https://king-upe.github.io/DevDeck/download.html">Download</a> ·
+    <a href="https://king-upe.github.io/DevDeck/help.html">Help</a>
   </p>
 </div>
 
-DevDeck is a sleek desktop application that allows you to manage all of your development workspaces in one place. Easily scan folders for projects, manage built-in terminal tabs, run custom commands, and organize your environment.
+![DevDeck with two projects running](docs/assets/img/home-light.webp)
 
-## 🚀 Download & Install
+DevDeck is a free desktop app for Windows, macOS and Linux. It finds the projects on your computer, works out how each one starts, and gives them all the same button. When one does not start, it reads the output, says what is wrong in a sentence and offers the fix.
 
-You can download the latest installer for Windows, macOS, or Linux from the [Releases Page](../../releases).
+## What it does
 
----
+- **One Start for everything.** Node.js, PHP, Python, Ruby, Go, Rust, Java, .NET, Flutter, Docker and plain HTML. Packages that are missing are installed first.
+- **Says why it failed.** A taken port, a missing tool, a missing `.env`, an old Node.js. Where there is a fix, it is a button.
+- **Picks up where you left off.** After a restart, one button starts what was running.
+- **Shows every port.** Including the servers a closed terminal or an AI agent left behind, and stops them.
+- **Points out work at risk.** Commits and files that exist only on this computer.
+- **Works from your phone.** Scan a code, then start, stop and open the same projects. There is an Android app, and a page for every other phone.
+- **Shares a running project.** A link for a client, for as long as you want it.
+- **Keyboard first.** `Ctrl K` finds, starts and opens anything.
 
-## ⚠️ Installation Guide (Bypassing Warnings)
+No account is needed, and nothing is tracked.
 
-Because this app is independently developed and currently unsigned by a paid global certificate authority, your operating system will likely display a security warning when you try to install or run it for the first time. **This is completely normal for open-source independent apps.**
+## Install
 
-Here is how to safely bypass the warnings and install DevDeck:
+Get it from the [download page](https://king-upe.github.io/DevDeck/download.html) or from [Releases](https://github.com/KING-UPE/DevDeck/releases/latest).
 
-### 🪟 For Windows Users (SmartScreen Warning)
-When you run the `.exe` or `.msi` setup file, Windows SmartScreen will display a blue box saying **"Windows protected your PC"**.
+The installers are not signed with a paid certificate, so your computer warns you the first time:
 
-1. Click on the **"More info"** text link directly under the message.
-2. A new button will appear at the bottom right that says **"Run anyway"**.
-3. Click **"Run anyway"** to launch the installer!
+- **Windows:** choose **More info**, then **Run anyway**.
+- **macOS:** open **System Settings**, **Privacy & Security**, and choose **Open Anyway**.
+- **Linux:** allow the AppImage to run as a program (`chmod +x`), then open it.
 
-*(Note: Depending on your antivirus settings, you may also need to click "Allow" if it prompts you about an unknown publisher).*
+## Work on DevDeck
 
-### 🍎 For macOS Users (Unverified Developer Warning)
-When you try to open the `.dmg` or the installed DevDeck app, macOS will tell you that the app **"cannot be opened because the developer cannot be verified."**
+You need [Node.js](https://nodejs.org) 22 or newer and [Rust](https://rustup.rs), plus [Tauri's requirements](https://tauri.app/start/prerequisites/) for your system.
 
-1. Click **Cancel** on the warning popup.
-2. Open your Mac's **System Settings**.
-3. Go to **Privacy & Security** and scroll down to the "Security" section.
-4. You will see a message saying DevDeck was blocked. Click the **"Open Anyway"** button next to it.
-5. Provide your Mac password and click **Open**. 
-*(You only have to do this once! DevDeck will open normally from then on).*
-
-### 🐧 For Linux Users
-If you downloaded the `.AppImage`:
-1. Right-click the `.AppImage` file and select **Properties**.
-2. Go to the **Permissions** tab.
-3. Check the box that says **"Allow executing file as program"**.
-4. Double-click the file to run it!
-
----
-
-## Contributing
-Clone the repository and run:
 ```bash
 npm install
-npm run tauri dev
+npm run dev      # the app
+npm run ui       # only the screens, in a browser, with sample projects
+npm run build    # installers for this computer
 ```
+
+A development copy can run beside the installed one, with its own data and port:
+
+```bash
+DEVDECK_DATA_DIR=/tmp/devdeck DEVDECK_PORT=7431 DEVDECK_HOST=127.0.0.1 npm run dev
+```
+
+### Where things are
+
+| Folder | What it is |
+| --- | --- |
+| `src/` | The screens. Plain HTML, CSS and JavaScript modules, with no build step |
+| `src-tauri/src/` | The engine, in Rust: finding projects, running them, reading failures, ports, phone access |
+| `mobile/` | The phone app. The same files are served to phones that use the browser |
+| `site/` | The website's source. `node site/build.mjs` writes `docs/`, which GitHub Pages serves |
+| `cloud/` | Database setup for the optional account |
+
+The engine starts at [`engine.rs`](src-tauri/src/engine.rs). What it can recognise in a failure is in [`diagnose.rs`](src-tauri/src/diagnose.rs), and each rule there has a test beside it: that is the best place for a first contribution.
+
+### Tests
+
+```bash
+npm test                              # the screens
+cd src-tauri && cargo test --lib      # the engine
+node site/build.mjs && node site/check.mjs
+```
+
+[TESTING.md](TESTING.md) lists what has to be tried by hand before a release.
+
+### The Android app
+
+```powershell
+cd mobile
+.\build-apk.ps1
+```
+
+It needs the Android SDK with an NDK, and Java 17 or newer.
+
+## Licence
+
+[MIT](LICENSE)

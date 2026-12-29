@@ -1,14 +1,17 @@
 {
-  "name": "DevDeck Remote",
+  "name": "DevDeck",
   "short_name": "DevDeck",
-  "description": "Preview the dev servers running on your PC, from your phone.",
+  "description": "Start, stop and open the projects on your computer.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#050914",
-  "theme_color": "#050914",
-  "categories": ["developer", "productivity"],
+  "background_color": "#f2f2f0",
+  "theme_color": "#f2f2f0",
+  "categories": [
+    "developer",
+    "productivity"
+  ],
   "icons": [
     {
       "src": "/icon-256.png",

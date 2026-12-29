@@ -8,8 +8,9 @@
 //! Session tokens come from the OS CSPRNG.
 
 use crate::db::Db;
+use crate::keys;
 use argon2::{
-    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
+    password_hash::{phc::PasswordHash, PasswordVerifier},
     Argon2,
 };
 use serde::{Deserialize, Serialize};
@@ -50,7 +51,9 @@ pub fn random_token() -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(test)]
 pub fn hash_password(password: &str) -> Result<String, String> {
+    use argon2::password_hash::PasswordHasher as _;
     Argon2::default()
         .hash_password(password.as_bytes())
         .map(|h| h.to_string())
@@ -66,15 +69,11 @@ pub fn verify_password(password: &str, stored_hash: &str) -> bool {
         .is_ok()
 }
 
-/// Is this machine claimed by anybody?
+/// Does this machine have an account a phone could sign in with?
 ///
-/// An unclaimed machine stays open on the LAN, because demanding a login
-/// nobody has created would lock a user out of their own computer. Once
-/// claimed, access is gated.
-///
-/// A cloud sign-in counts. It is the only account most users will ever create,
-/// and checking the local table alone left a cloud-signed-in machine looking
-/// unclaimed - which served every project to anyone who could reach it.
+/// Only decides what the sign-in screen offers. It must never decide whether a
+/// session is needed: a machine without an account used to be open to everyone
+/// on the network, including the endpoint that runs commands.
 pub fn has_account(db: &Db) -> bool {
     db.account().is_some() || crate::cloud::owner(db).is_some()
 }
@@ -87,6 +86,7 @@ pub fn username(db: &Db) -> Option<String> {
 ///
 /// Existing sessions are dropped: a password change must not leave an old
 /// phone signed in.
+#[cfg(test)]
 pub fn set_account(db: &Db, username: &str, password: &str) -> Result<(), String> {
     if username.trim().is_empty() {
         return Err("Username cannot be empty".into());
@@ -129,26 +129,15 @@ pub fn revoke_all_sessions(db: &Db) -> Result<(), String> {
     db.clear_sessions()
 }
 
-/// Strip the script name from a `"<path>:<script>"` process key.
-///
-/// The index guard skips a Windows drive letter's colon, so `"D:\proj"` with
-/// no script is left whole.
-pub fn project_path_of(key: &str) -> &str {
-    match key.rfind(':') {
-        Some(i) if i > 2 => &key[..i],
-        _ => key,
-    }
-}
-
 /// Sharing is a property of the project, not of each script it happens to be
 /// running, so both sides resolve the key down to its path first. Otherwise
 /// `npm run dev` and `npm start` on one folder would need sharing separately.
 pub fn visibility_of(db: &Db, project_key: &str) -> Visibility {
-    Visibility::from_str(&db.visibility_of(project_path_of(project_key)))
+    Visibility::from_str(&db.visibility_of(keys::path_of(project_key)))
 }
 
 pub fn set_visibility(db: &Db, project_key: &str, v: Visibility) -> Result<(), String> {
-    db.set_visibility(project_path_of(project_key), v.as_str())
+    db.set_visibility(keys::path_of(project_key), v.as_str())
 }
 
 #[cfg(test)]
@@ -159,7 +148,7 @@ mod tests {
         Db::open_in_memory().unwrap()
     }
 
-#[test]
+    #[test]
     fn a_cloud_sign_in_claims_the_machine() {
         let d = db();
         assert!(!has_account(&d), "a fresh machine is unclaimed");
@@ -233,7 +222,7 @@ mod tests {
         assert!(!is_valid_session(&d, &old), "old phone session survived");
     }
 
-#[test]
+    #[test]
     fn sharing_covers_a_whole_project_not_one_script() {
         let d = db();
         set_visibility(&d, "D:/proj:dev", Visibility::Public).unwrap();
@@ -243,13 +232,6 @@ mod tests {
         assert_eq!(visibility_of(&d, "D:/proj"), Visibility::Public);
         // A different project does not.
         assert_eq!(visibility_of(&d, "D:/other:dev"), Visibility::Private);
-    }
-
-    #[test]
-    fn a_drive_letter_colon_is_not_a_script_separator() {
-        assert_eq!(project_path_of("D:/proj"), "D:/proj");
-        assert_eq!(project_path_of("D:/proj:dev"), "D:/proj");
-        assert_eq!(project_path_of("D:/a/b:live server"), "D:/a/b");
     }
 
     #[test]

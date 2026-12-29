@@ -1,6 +1,6 @@
 //! Detection of the HTTP port a spawned dev server binds to.
 //!
-//! DevDeck launches dev servers as opaque `cmd` invocations, so the only
+//! DevDeck launches dev servers as opaque shell commands, so the only
 //! reliable signal about where a server ended up listening is the banner it
 //! prints on startup. This module turns those banners into a port number so the
 //! gateway knows where to proxy.
@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 /// wraps its URLs in them, so stripping has to happen before matching.
 fn ansi_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]").unwrap())
+    RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap())
 }
 
 /// `http://localhost:5173/`, `http://127.0.0.1:8000`, `http://[::1]:3000`.
@@ -29,6 +29,14 @@ fn url_re() -> &'static Regex {
 fn port_word_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)\bport[:= ]\s*(\d{2,5})\b").unwrap())
+}
+
+/// `listening on :8080`, `started server on [::]:3000`.
+fn bare_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:listening|started|running|serving)\b.*\s(?:\[::1?\]|0\.0\.0\.0|127\.0\.0\.1|localhost|\*)?:(\d{2,5})\b").unwrap()
+    })
 }
 
 /// Lines reporting a *conflict* rather than a successful bind. Vite prints
@@ -61,7 +69,7 @@ pub fn detect_port(line: &str) -> Option<u16> {
             .filter(|p| *p > 0)
     };
 
-    from(url_re()).or_else(|| from(port_word_re()))
+    from(url_re()).or_else(|| from(port_word_re())).or_else(|| from(bare_re()))
 }
 
 #[cfg(test)]
@@ -85,6 +93,8 @@ mod tests {
             (" * Running on http://127.0.0.1:5000", 5000),
             ("Server running on port 4000", 4000),
             ("listening on port 9229", 9229),
+            ("listening on :8080", 8080),
+            ("ready - started server on 0.0.0.0:3000, url: soon", 3000),
         ];
         for (line, want) in cases {
             assert_eq!(detect_port(line), Some(want), "line: {line}");
@@ -107,5 +117,6 @@ mod tests {
     fn ignores_ordinary_output() {
         assert_eq!(detect_port("compiled successfully in 412ms"), None);
         assert_eq!(detect_port(""), None);
+        assert_eq!(detect_port("Server started at 12:34:56"), None);
     }
 }

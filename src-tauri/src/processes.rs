@@ -1,40 +1,43 @@
-//! Recent output and restart details for running dev servers.
+//! Recent output of everything DevDeck has started.
 //!
-//! The desktop UI receives process output as Tauri events, which the gateway
-//! cannot see. That left the phone able to show a preview but not *why* it was
-//! blank: a failed build looks identical to a slow one.
-//!
-//! This keeps a bounded tail of each process's output, plus the command that
-//! started it, so the phone can read logs and restart a server that died.
+//! Shared by the desktop window, the phone and the failure messages. Bounded,
+//! because a chatty dev server left on for a week should not eat the memory of
+//! the machine it runs on.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
 
-/// Lines kept per process. Enough to cover a stack trace or a failed build
-/// without letting a chatty server grow without bound.
-const MAX_LINES: usize = 400;
+/// Lines kept per script.
+const MAX_LINES: usize = 2000;
 
 /// Characters kept per line, so one enormous line cannot blow up memory.
 const MAX_LINE: usize = 2000;
 
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, serde::Serialize, Debug)]
 pub struct LogLine {
-    /// Monotonic within a process, so a client can ask for "everything after n".
+    /// Counts up for as long as DevDeck runs, across restarts, so a client can
+    /// ask for "everything after n" without ever seeing a number twice.
     pub seq: u64,
-    /// "stdout" or "stderr".
+    /// "stdout", "stderr" or "note" for a remark by DevDeck itself.
     pub stream: String,
     pub text: String,
+    /// Carries on the line before it. Programs that ask a question leave the
+    /// line open, and waiting for its end meant the question never appeared.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
+    /// The first line of a run. Whatever a screen still shows is the run
+    /// before, and an old error above a working server reads as a new one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub first: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Entry {
     lines: VecDeque<LogLine>,
     next_seq: u64,
-    /// Where the process was started and what was run, so it can be restarted.
-    project_path: String,
     command: String,
-    script_name: String,
+    begun: bool,
 }
 
 #[derive(Clone)]
@@ -47,92 +50,68 @@ pub struct Registry {
 impl Default for Registry {
     fn default() -> Self {
         let (tx, _) = broadcast::channel(64);
-        Registry {
-            inner: Arc::new(Mutex::new(HashMap::new())),
-            tx,
-        }
+        Registry { inner: Arc::new(Mutex::new(HashMap::new())), tx }
     }
 }
 
 impl Registry {
-    /// Record how a process was started, so it can be restarted later.
-    pub fn register(&self, key: &str, project_path: &str, script_name: &str, command: &str) {
+    /// Begin a run. The previous run's output is dropped.
+    pub fn begin(&self, key: &str, command: &str) {
         let mut map = self.inner.lock().unwrap();
-        let e = map.entry(key.to_string()).or_insert_with(|| Entry {
-            lines: VecDeque::new(),
-            next_seq: 0,
-            project_path: String::new(),
-            command: String::new(),
-            script_name: String::new(),
-        });
-        e.project_path = project_path.to_string();
+        let e = map.entry(key.to_string()).or_default();
         e.command = command.to_string();
-        e.script_name = script_name.to_string();
-        // A restart should not replay the previous run's output.
         e.lines.clear();
+        e.begun = true;
     }
 
-    pub fn append(&self, key: &str, stream: &str, text: &str) {
+    pub fn append(&self, key: &str, stream: &str, text: &str, more: bool) -> Option<LogLine> {
         let text = text.trim_end_matches(['\n', '\r']);
-        let text = if text.chars().count() > MAX_LINE {
-            text.chars().take(MAX_LINE).collect::<String>()
-        } else {
-            text.to_string()
-        };
-
-        {
+        let text: String = text.chars().take(MAX_LINE).collect();
+        let line = {
             let mut map = self.inner.lock().unwrap();
-            let Some(e) = map.get_mut(key) else { return };
-            let seq = e.next_seq;
+            let e = map.get_mut(key)?;
+            let line = LogLine { seq: e.next_seq, stream: stream.to_string(), text, more, first: std::mem::take(&mut e.begun) };
             e.next_seq += 1;
-            e.lines.push_back(LogLine {
-                seq,
-                stream: stream.to_string(),
-                text,
-            });
+            e.lines.push_back(line.clone());
             while e.lines.len() > MAX_LINES {
                 e.lines.pop_front();
             }
-        }
-
-        // No receivers simply means nobody is watching the logs.
+            line
+        };
+        // No receivers simply means nobody is watching.
         let _ = self.tx.send(key.to_string());
+        Some(line)
     }
 
     /// Lines with `seq` greater than `after`, oldest first.
-    ///
-    /// `after` of `None` returns the whole retained tail.
     pub fn since(&self, key: &str, after: Option<u64>) -> Vec<LogLine> {
         let map = self.inner.lock().unwrap();
         let Some(e) = map.get(key) else { return Vec::new() };
-        e.lines
-            .iter()
-            .filter(|l| after.map(|a| l.seq > a).unwrap_or(true))
-            .cloned()
-            .collect()
+        e.lines.iter().filter(|l| after.is_none_or(|a| l.seq > a)).cloned().collect()
     }
 
-    /// How the process was started: (project path, script name, command).
-    pub fn command_for(&self, key: &str) -> Option<(String, String, String)> {
+    /// The last `n` lines as plain text, for working out why a script failed.
+    pub fn tail(&self, key: &str, n: usize) -> Vec<String> {
         let map = self.inner.lock().unwrap();
-        map.get(key)
-            .filter(|e| !e.command.is_empty())
-            .map(|e| (e.project_path.clone(), e.script_name.clone(), e.command.clone()))
+        let Some(e) = map.get(key) else { return Vec::new() };
+        let from = e.lines.len().saturating_sub(n);
+        e.lines.iter().skip(from).filter(|l| l.stream != "note").map(|l| l.text.clone()).collect()
+    }
+
+    /// The command a script was last started with.
+    pub fn command(&self, key: &str) -> Option<String> {
+        let map = self.inner.lock().unwrap();
+        map.get(key).map(|e| e.command.clone()).filter(|c| !c.is_empty())
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<String> {
         self.tx.subscribe()
     }
 
-    /// Drop a process's retained output, keeping its restart details.
     pub fn clear(&self, key: &str) {
         if let Some(e) = self.inner.lock().unwrap().get_mut(key) {
             e.lines.clear();
         }
-    }
-
-    pub fn known_keys(&self) -> Vec<String> {
-        self.inner.lock().unwrap().keys().cloned().collect()
     }
 }
 
@@ -142,95 +121,85 @@ mod tests {
 
     fn reg() -> Registry {
         let r = Registry::default();
-        r.register("proj:dev", "D:/proj", "dev", "npm run dev");
+        r.begin("proj:dev", "npm run dev");
         r
     }
 
     #[test]
     fn keeps_output_in_order() {
         let r = reg();
-        r.append("proj:dev", "stdout", "one");
-        r.append("proj:dev", "stderr", "two");
-
+        r.append("proj:dev", "stdout", "one\r\n", false);
+        r.append("proj:dev", "stderr", "two", false);
         let lines = r.since("proj:dev", None);
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].text, "one");
-        assert_eq!(lines[0].seq, 0);
-        assert_eq!(lines[1].stream, "stderr");
-        assert_eq!(lines[1].seq, 1);
+        assert_eq!((lines[0].text.as_str(), lines[0].seq), ("one", 0));
+        assert_eq!((lines[1].stream.as_str(), lines[1].seq), ("stderr", 1));
     }
 
     #[test]
     fn since_returns_only_what_is_new() {
         let r = reg();
         for i in 0..5 {
-            r.append("proj:dev", "stdout", &format!("line {i}"));
+            r.append("proj:dev", "stdout", &format!("line {i}"), false);
         }
         let tail = r.since("proj:dev", Some(2));
-        assert_eq!(tail.len(), 2, "expected seq 3 and 4, got {tail:?}", tail = tail.len());
-        assert_eq!(tail[0].seq, 3);
+        assert_eq!(tail.iter().map(|l| l.seq).collect::<Vec<_>>(), [3, 4]);
     }
 
     #[test]
-    fn output_is_bounded_but_sequence_keeps_climbing() {
+    fn output_is_bounded_but_the_count_keeps_climbing() {
         let r = reg();
         for i in 0..(MAX_LINES + 50) {
-            r.append("proj:dev", "stdout", &format!("line {i}"));
+            r.append("proj:dev", "stdout", &format!("line {i}"), false);
         }
         let lines = r.since("proj:dev", None);
-        assert_eq!(lines.len(), MAX_LINES, "buffer grew past its cap");
-        // Oldest lines were dropped, so the first seq is not 0.
+        assert_eq!(lines.len(), MAX_LINES);
         assert_eq!(lines[0].seq, 50);
-        assert_eq!(lines.last().unwrap().seq as usize, MAX_LINES + 49);
     }
 
     #[test]
-    fn a_single_huge_line_is_truncated() {
+    fn one_huge_line_is_cut() {
         let r = reg();
-        r.append("proj:dev", "stdout", &"x".repeat(MAX_LINE * 3));
-        let lines = r.since("proj:dev", None);
-        assert_eq!(lines[0].text.chars().count(), MAX_LINE);
+        r.append("proj:dev", "stdout", &"x".repeat(MAX_LINE * 3), false);
+        assert_eq!(r.since("proj:dev", None)[0].text.len(), MAX_LINE);
     }
 
     #[test]
-    fn trailing_newlines_are_stripped() {
+    fn the_first_line_of_a_run_says_so() {
         let r = reg();
-        r.append("proj:dev", "stdout", "hello\r\n");
-        assert_eq!(r.since("proj:dev", None)[0].text, "hello");
+        r.append("proj:dev", "stderr", "it broke", false);
+        r.append("proj:dev", "stdout", "more", false);
+        r.begin("proj:dev", "npm run dev");
+        let line = r.append("proj:dev", "stdout", "ready", false).unwrap();
+        assert!(line.first && line.seq == 2);
+        assert!(!r.append("proj:dev", "stdout", "again", false).unwrap().first);
     }
 
     #[test]
-    fn output_for_an_unknown_process_is_dropped() {
+    fn a_new_run_starts_clean_but_never_reuses_a_number() {
+        // A phone that has seen line 7 asks for what came after it. Counting
+        // from zero again would hide the first lines of the new run.
         let r = reg();
-        r.append("ghost:dev", "stdout", "noise");
-        assert!(r.since("ghost:dev", None).is_empty());
-    }
-
-    #[test]
-    fn remembers_how_to_restart() {
-        let r = reg();
-        let (path, script, cmd) = r.command_for("proj:dev").unwrap();
-        assert_eq!(path, "D:/proj");
-        assert_eq!(script, "dev");
-        assert_eq!(cmd, "npm run dev");
-        assert!(r.command_for("other:dev").is_none());
-    }
-
-    #[test]
-    fn restarting_does_not_replay_the_previous_run() {
-        let r = reg();
-        r.append("proj:dev", "stdout", "from the old run");
-        r.register("proj:dev", "D:/proj", "dev", "npm run dev");
-        assert!(r.since("proj:dev", None).is_empty(), "stale output survived a restart");
-        assert!(r.command_for("proj:dev").is_some(), "restart details were lost");
-    }
-
-    #[test]
-    fn clearing_keeps_the_restart_details() {
-        let r = reg();
-        r.append("proj:dev", "stdout", "noise");
-        r.clear("proj:dev");
+        r.append("proj:dev", "stdout", "from the old run", false);
+        r.begin("proj:dev", "npm run dev");
         assert!(r.since("proj:dev", None).is_empty());
-        assert!(r.command_for("proj:dev").is_some());
+        r.append("proj:dev", "stdout", "new", false);
+        assert_eq!(r.since("proj:dev", Some(0)).len(), 1);
+    }
+
+    #[test]
+    fn unknown_scripts_are_quiet() {
+        let r = reg();
+        assert!(r.append("ghost:dev", "stdout", "noise", false).is_none());
+        assert!(r.since("ghost:dev", None).is_empty());
+        assert!(r.command("ghost:dev").is_none());
+        assert_eq!(r.command("proj:dev").as_deref(), Some("npm run dev"));
+    }
+
+    #[test]
+    fn our_own_notes_do_not_count_as_the_scripts_output() {
+        let r = reg();
+        r.append("proj:dev", "note", "Installing packages", false);
+        r.append("proj:dev", "stderr", "boom", false);
+        assert_eq!(r.tail("proj:dev", 10), ["boom"]);
     }
 }

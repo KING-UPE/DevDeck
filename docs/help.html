@@ -1,233 +1,129 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; connect-src https://api.github.com; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>DevDeck help: add projects, fix ports, use your phone</title>
+<meta name="description" content="How to add your projects to DevDeck, start and stop them, fix one that fails, free a port that is in use, connect your phone and share a running project.">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+<link rel="canonical" href="https://king-upe.github.io/DevDeck/help.html">
+<meta name="google-site-verification" content="RdZXYOYQ8MDaXoRJQwWqoU8iVnyaSWaRL-9FbuEAXOU">
+<meta name="author" content="Upendra Dasanayaka">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="DevDeck">
+<meta property="og:title" content="DevDeck help: add projects, fix ports, use your phone">
+<meta property="og:description" content="How to add your projects to DevDeck, start and stop them, fix one that fails, free a port that is in use, connect your phone and share a running project.">
+<meta property="og:url" content="https://king-upe.github.io/DevDeck/help.html">
+<meta property="og:locale" content="en_US">
+<meta property="og:image" content="https://king-upe.github.io/DevDeck/assets/img/share.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="DevDeck logo and the words Press Start. It runs, or it tells you why, above the app with two projects running">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="DevDeck help: add projects, fix ports, use your phone">
+<meta name="twitter:description" content="How to add your projects to DevDeck, start and stop them, fix one that fails, free a port that is in use, connect your phone and share a running project.">
+<meta name="twitter:image" content="https://king-upe.github.io/DevDeck/assets/img/share.jpg">
+<meta name="twitter:image:alt" content="DevDeck logo and the words Press Start. It runs, or it tells you why, above the app with two projects running">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#f4f4f2" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#131314" media="(prefers-color-scheme: dark)">
+<link rel="icon" type="image/png" sizes="32x32" href="/DevDeck/assets/img/favicon-32.png?v=be996bdb">
+<link rel="icon" type="image/png" sizes="192x192" href="/DevDeck/assets/img/icon-192.png?v=83626794">
+<link rel="apple-touch-icon" sizes="180x180" href="/DevDeck/assets/img/apple-touch-icon.png?v=7ac41078">
+<link rel="preload" href="/DevDeck/assets/fonts/geist.woff2?v=67bf41ef" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/DevDeck/assets/site.css?v=90a65058">
+<script src="/DevDeck/assets/site.js?v=72d14cbc" defer></script>
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","@id":"https://king-upe.github.io/DevDeck/help.html#page","url":"https://king-upe.github.io/DevDeck/help.html","name":"DevDeck help: add projects, fix ports, use your phone","description":"How to add your projects to DevDeck, start and stop them, fix one that fails, free a port that is in use, connect your phone and share a running project.","inLanguage":"en","isPartOf":{"@id":"https://king-upe.github.io/DevDeck/#website"},"about":{"@id":"https://king-upe.github.io/DevDeck/#app"},"author":{"@id":"https://king-upe.github.io/DevDeck/#upendra"}},{"@type":"SoftwareApplication","@id":"https://king-upe.github.io/DevDeck/#app","name":"DevDeck","url":"https://king-upe.github.io/DevDeck/","applicationCategory":"DeveloperApplication","operatingSystem":"Windows 10, Windows 11, macOS, Linux","softwareVersion":"1.1.2","datePublished":"2026-10-01","downloadUrl":"https://king-upe.github.io/DevDeck/download.html","releaseNotes":"https://github.com/KING-UPE/DevDeck/releases","softwareHelp":{"@type":"CreativeWork","url":"https://king-upe.github.io/DevDeck/help.html"},"screenshot":"https://king-upe.github.io/DevDeck/assets/img/home-light.webp","image":"https://king-upe.github.io/DevDeck/assets/img/share.jpg","license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,"description":"DevDeck finds the projects on your computer, starts them with one button, explains why one did not start and offers the fix.","featureList":["Finds projects and works out how each one starts","Installs missing packages before starting","Explains failed starts and offers a fix","Shows what is listening on each port and stops it","Starts, stops and opens projects from a phone","Lists commits and files that exist only on this computer"],"offers":{"@type":"Offer","price":"0","priceCurrency":"USD","availability":"https://schema.org/InStock"},"author":{"@id":"https://king-upe.github.io/DevDeck/#upendra"},"codeRepository":"https://github.com/KING-UPE/DevDeck"},{"@type":"WebSite","@id":"https://king-upe.github.io/DevDeck/#website","name":"DevDeck","url":"https://king-upe.github.io/DevDeck/","inLanguage":"en","description":"The website of DevDeck, a free app that starts the projects on your computer.","publisher":{"@id":"https://king-upe.github.io/DevDeck/#upendra"}},{"@type":"Person","@id":"https://king-upe.github.io/DevDeck/#upendra","name":"Upendra Dasanayaka","alternateName":"KING-UPE","jobTitle":"Software Engineer","description":"Software engineer from Sri Lanka, known as KING-UPE on GitHub. Designed and built DevDeck.","url":"https://upendradasanayaka.com/","image":"https://king-upe.github.io/DevDeck/assets/img/upendra-dasanayaka-720.webp","email":"mailto:upendra.dasanayaka.dev@gmail.com","nationality":{"@type":"Country","name":"Sri Lanka"},"sameAs":["https://upendradasanayaka.com/","https://github.com/KING-UPE","https://www.linkedin.com/in/upendra-dasanayaka/"]}]}</script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to the page</a>
+<header class="bar">
+  <div class="wrap bar-row">
+    <a class="brand" href="/DevDeck/"><img src="/DevDeck/assets/img/icon-192.png?v=83626794" width="30" height="30" alt="">DevDeck</a>
+    <nav class="bar-links" aria-label="Main"><a href="/DevDeck/#how">How it works</a><a href="/DevDeck/help.html" aria-current="page">Help</a><a href="/DevDeck/about.html">Developer</a></nav>
+    <a class="btn btn-main btn-small" href="/DevDeck/download.html">Download</a>
+    <details class="menu">
+      <summary aria-label="Menu"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16"/><path d="M4 16h16"/></svg></summary>
+      <nav class="menu-panel" aria-label="Menu"><a href="/DevDeck/#how">How it works</a><a href="/DevDeck/help.html" aria-current="page">Help</a><a href="/DevDeck/about.html">Developer</a></nav>
+    </details>
+  </div>
+</header>
+<main id="main">
 
-    <!-- Search Console ownership -->
-    <meta name="google-site-verification" content="RdZXYOYQ8MDaXoRJQwWqoU8iVnyaSWaRL-9FbuEAXOU" />
-
-    <!-- Primary -->
-    <title>DevDeck Documentation &mdash; Setup, Script Runner &amp; Process Manager</title>
-    <meta name="description" content="Official DevDeck documentation: install the app, auto-detect your workspaces, run npm and cargo scripts from the built-in terminal, and kill ghost Node, Rust or Python processes." />
-    <meta name="keywords" content="DevDeck documentation, DevDeck guide, DevDeck tutorial, DevDeck help, how to use DevDeck, DevDeck script runner, DevDeck process manager, EADDRINUSE fix" />
-    <meta name="author" content="Upendra Dasanayaka" />
-    <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1" />
-    <meta name="googlebot" content="index, follow, max-image-preview:large, max-snippet:-1" />
-    <link rel="canonical" href="https://king-upe.github.io/DevDeck/help.html" />
-    <meta name="theme-color" content="#0a0a0f" />
-    <meta name="application-name" content="DevDeck" />
-    <meta name="apple-mobile-web-app-title" content="DevDeck" />
-
-    <!-- Icons -->
-    <link rel="icon" type="image/png" href="https://king-upe.github.io/DevDeck/favicon.png" />
-    <link rel="apple-touch-icon" href="https://king-upe.github.io/DevDeck/favicon.png" />
-
-    <!-- Open Graph -->
-    <meta property="og:type" content="article" />
-    <meta property="og:site_name" content="DevDeck" />
-    <meta property="og:locale" content="en_US" />
-    <meta property="og:url" content="https://king-upe.github.io/DevDeck/help.html" />
-    <meta property="og:title" content="DevDeck Documentation &mdash; Setup, Script Runner &amp; Process Manager" />
-    <meta property="og:description" content="Official DevDeck documentation: install the app, auto-detect your workspaces, run npm and cargo scripts from the built-in terminal, and kill ghost Node, Rust or Python processes." />
-    <meta property="og:image" content="https://king-upe.github.io/DevDeck/ss.png" />
-    <meta property="og:image:width" content="1359" />
-    <meta property="og:image:height" content="717" />
-    <meta property="og:image:alt" content="The DevDeck desktop app showing auto-detected projects, script runner and built-in terminal" />
-
-    <!-- Twitter -->
-    <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:url" content="https://king-upe.github.io/DevDeck/help.html" />
-    <meta name="twitter:title" content="DevDeck Documentation &mdash; Setup, Script Runner &amp; Process Manager" />
-    <meta name="twitter:description" content="Official DevDeck documentation: install the app, auto-detect your workspaces, run npm and cargo scripts from the built-in terminal, and kill ghost Node, Rust or Python processes." />
-    <meta name="twitter:image" content="https://king-upe.github.io/DevDeck/ss.png" />
-    <meta name="twitter:image:alt" content="The DevDeck desktop app showing auto-detected projects, script runner and built-in terminal" />
-
-    <!-- Performance -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link rel="stylesheet" href="./style.css" />
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  </head>
-  <body>
-    <div class="ambient-ball"></div>
-    <!-- Header -->
-    <header>
-      <div class="container">
-        <nav class="nav-container glass">
-          <a href="/DevDeck/" class="logo">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-accent"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>
-            DevDeck
-          </a>
-                    <button class="hamburger" aria-label="Toggle Menu">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
-          </button>
-          <div class="nav-links">
-            <a href="/DevDeck/">Home</a>
-            <a href="/DevDeck/download.html">Download</a>
-            <a href="/DevDeck/help.html" class="active">Documentation</a>
-            <a href="/DevDeck/about.html">About Developer</a>
-          </div>
-        </nav>
-      </div>
-    </header>
-
-    <!-- Main Content -->
-    <main style="flex: 1;">
-      <section class="section" style="padding-top: 8rem;">
-        <div class="container" style="max-width: 900px;">
-          <nav class="breadcrumb" aria-label="Breadcrumb">
-          <a href="/DevDeck/">DevDeck</a> <span aria-hidden="true">/</span> <span aria-current="page">Documentation</span>
-        </nav>
-        <h1 class="text-gradient" style="margin-bottom: 1rem;">DevDeck Documentation</h1>
-          <p style="font-size: 1.1rem; margin-bottom: 3rem;">A comprehensive guide to installing, configuring, and mastering DevDeck.</p>
-          
-          <div class="glass-card" style="margin-bottom: 2.5rem; border-color: var(--border-highlight);">
-            <h2 class="text-accent" style="font-size: 1.75rem; display: flex; align-items: center; gap: 0.5rem;">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>
-              1. Getting Started
-            </h2>
-            <p>DevDeck is designed to stay completely out of your way until you need it. When you first launch the app, you will be greeted by the <strong>Interactive Tour</strong>.</p>
-            <p>We highly recommend taking the 5-step tour to familiarize yourself with the interface. Once the tour finishes, click the <strong>Auto-Detect</strong> button. DevDeck will automatically scan all your drives (A: to Z:) to find your Node.js, Rust, and Python projects and organize them for you.</p>
-          </div>
-
-          <div class="glass-card" style="margin-bottom: 2.5rem;">
-            <h2 class="text-accent" style="font-size: 1.75rem; display: flex; align-items: center; gap: 0.5rem;">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect><line x1="8" y1="21" x2="16" y2="21"></line><line x1="12" y1="17" x2="12" y2="21"></line></svg>
-              2. Managing Workspaces & Projects
-            </h2>
-            <p>A <strong>Workspace</strong> is simply a parent folder on your hard drive that contains your projects. For example, if you keep all your code in <code>C:\Users\John\Documents\GitHub</code>, that directory is your workspace.</p>
-            <ul style="color: var(--text-secondary); margin-left: 1.5rem; margin-bottom: 1rem; line-height: 1.8;">
-              <li><strong>Navigating:</strong> Select a workspace on the left sidebar to view its child projects.</li>
-              <li><strong>Filtering & Searching:</strong> Use the search bar at the bottom to quickly find a project by name, or filter by framework (React, Next.js, Rust, Vue, etc.) using the dropdown menu.</li>
-              <li><strong>Hiding Projects:</strong> Right-click or use the UI to hide projects you don't care about (e.g. old deprecated repositories). You can unhide them via the "Hidden Projects" toggle at the bottom.</li>
-            </ul>
-          </div>
-
-          <div class="glass-card" style="margin-bottom: 2.5rem;">
-            <h2 class="text-accent" style="font-size: 1.75rem; display: flex; align-items: center; gap: 0.5rem;">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"></polyline><line x1="12" y1="19" x2="20" y2="19"></line></svg>
-              3. The Script Runner
-            </h2>
-            <p>When you click on a project, DevDeck parses your <code>package.json</code> or <code>Cargo.toml</code> and lists all available scripts.</p>
-            <p>Click the <strong>Run</strong> button next to any script (like <code>npm run dev</code> or <code>cargo build</code>) to execute it. The built-in terminal will pop up, streaming the live output seamlessly into the UI. You can run multiple scripts across multiple projects simultaneously, and DevDeck manages the terminals in the background.</p>
-          </div>
-
-          <div class="glass-card" style="margin-bottom: 2.5rem;">
-            <h2 class="text-accent" style="font-size: 1.75rem; display: flex; align-items: center; gap: 0.5rem;">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline></svg>
-              4. Process Manager
-            </h2>
-            <p>Ever tried to run a server and got an <code>EADDRINUSE</code> error because port 3000 is already taken? The Process Manager solves this.</p>
-            <p>Click <strong>Process Manager</strong> on the bottom left. It automatically queries your OS for any active Node, Rust, or Python servers running in the background. You can instantly kill them with one click, reclaiming your ports and keeping your system clean.</p>
-          </div>
-
-        </div>
-      </section>
-    </main>
-
-    <!-- Footer -->
-    <footer style="padding: 2.5rem 0 1.5rem 0; border: none; background: transparent;">
-      <div class="container">
-        <nav class="footer-nav" aria-label="Footer">
-          <a href="/DevDeck/">DevDeck Home</a>
-          <a href="/DevDeck/download.html">Download DevDeck</a>
-          <a href="/DevDeck/help.html">Documentation</a>
-          <a href="/DevDeck/about.html">About the Developer</a>
-          <a href="https://github.com/KING-UPE/DevDeck" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
-          <a href="https://github.com/KING-UPE/DevDeck/releases" target="_blank" rel="noopener noreferrer">Release Notes</a>
-          <a href="https://github.com/KING-UPE/DevDeck/issues" target="_blank" rel="noopener noreferrer">Report an Issue</a>
-        </nav>
-      </div>
-      <div class="container" style="display: flex; justify-content: space-between; align-items: center; color: var(--text-muted); font-size: 0.85rem; flex-wrap: wrap; gap: 1rem; margin-top: 1.5rem;">
-        <div>&copy; DevDeck. Open Source Software (MIT).</div>
-        <div>
-          Designed &amp; Developed by <a href="https://upendradasanayaka.vercel.app/" target="_blank" rel="noopener noreferrer" style="color: var(--text-primary); text-decoration: none; font-weight: 500; transition: color 0.2s;">Upendra Dasanayaka</a>
-        </div>
-      </div>
-    </footer>
-  <script>
-  document.addEventListener('DOMContentLoaded', () => {
-    const hamburger = document.querySelector('.hamburger');
-    const navLinks = document.querySelector('.nav-links');
-    if (hamburger && navLinks) {
-      hamburger.addEventListener('click', () => {
-        navLinks.classList.toggle('active');
-      });
-    }
-  });
-</script>
-<script type="application/ld+json">
-{
-  "@context": "https://schema.org",
-  "@graph": [
-    {
-      "@type": "WebSite",
-      "@id": "https://king-upe.github.io/DevDeck/#website",
-      "url": "https://king-upe.github.io/DevDeck/",
-      "name": "DevDeck",
-      "alternateName": [
-        "DevDeck App",
-        "DevDeck Project Manager"
-      ],
-      "description": "DevDeck is a free, open-source desktop project manager, script runner and process manager for developers.",
-      "inLanguage": "en",
-      "publisher": {
-        "@id": "https://king-upe.github.io/DevDeck/#upendra"
-      }
-    },
-    {
-      "@type": "Person",
-      "@id": "https://king-upe.github.io/DevDeck/#upendra",
-      "name": "Upendra Dasanayaka",
-      "url": "https://upendradasanayaka.vercel.app/",
-      "jobTitle": "Software Engineer",
-      "sameAs": [
-        "https://github.com/KING-UPE",
-        "https://upendradasanayaka.vercel.app/"
-      ]
-    },
-    {
-      "@type": "BreadcrumbList",
-      "@id": "https://king-upe.github.io/DevDeck/help.html#breadcrumb",
-      "itemListElement": [
-        {
-          "@type": "ListItem",
-          "position": 1,
-          "name": "DevDeck",
-          "item": "https://king-upe.github.io/DevDeck/"
-        },
-        {
-          "@type": "ListItem",
-          "position": 2,
-          "name": "Documentation",
-          "item": "https://king-upe.github.io/DevDeck/help.html"
-        }
-      ]
-    },
-    {
-      "@type": "TechArticle",
-      "@id": "https://king-upe.github.io/DevDeck/help.html#article",
-      "headline": "DevDeck Documentation",
-      "description": "Official DevDeck documentation: install the app, auto-detect your workspaces, run npm and cargo scripts from the built-in terminal, and kill ghost Node, Rust or Python processes.",
-      "url": "https://king-upe.github.io/DevDeck/help.html",
-      "inLanguage": "en",
-      "author": {
-        "@id": "https://king-upe.github.io/DevDeck/#upendra"
-      },
-      "publisher": {
-        "@id": "https://king-upe.github.io/DevDeck/#upendra"
-      },
-      "isPartOf": {
-        "@id": "https://king-upe.github.io/DevDeck/#website"
-      },
-      "about": {
-        "@id": "https://king-upe.github.io/DevDeck/#app"
-      },
-      "proficiencyLevel": "Beginner"
-    }
-  ]
-}
-</script>
+<div class="wrap page-top">
+  <h1>Help</h1>
+</div>
+<div class="wrap doc">
+  <nav class="toc" aria-label="On this page"><a href="#projects">Add your projects</a><a href="#start">Start, stop and open</a><a href="#problems">When something goes wrong</a><a href="#ports">Free a port</a><a href="#phone">Connect a phone</a><a href="#share">Share a running project</a><a href="#keys">Keyboard</a><a href="#closing">Closing the window</a><a href="#more">Get more help</a></nav>
+  <div class="prose">
+    <section id="projects"><h2>Add your projects</h2>
+<p>The first time you open DevDeck, press <strong>Choose a folder</strong> and pick the folder you keep your projects in. DevDeck finds the projects inside it, several folders deep, and works out how each one starts.</p>
+<p>Your projects are in more than one place? Add the other folders in <strong>Settings</strong>. New projects show up by themselves. If one does not, press <kbd>F5</kbd>.</p>
+<p>To take a project off the list, open its menu and choose <strong>Hide from DevDeck</strong>. Nothing is deleted, and Settings brings it back.</p>
+</section>
+    <section id="start"><h2>Start, stop and open</h2>
+<p><strong>Start</strong> runs what the project needs. If its packages are not installed, that happens first. When the server is up, <strong>Open</strong> takes you to its page.</p>
+<p>A repository with a website and an API in it starts both with one press. You can also start each part, or any script, by itself.</p>
+<p>If DevDeck picks the wrong command, open the project's menu and change <strong>What Start runs</strong>. It remembers your choice.</p>
+<p>To answer a question from a script, type in the field under its output. The same field runs any command in the project's folder.</p>
+</section>
+    <section id="problems"><h2>When something goes wrong</h2>
+<p>When a project does not start, DevDeck reads what it printed and tells you the reason. If it knows the fix, the fix is a button:</p>
+<ul>
+<li>The port is taken: stop what holds it, and start again.</li>
+<li>Packages are missing or out of date: install them, and start again.</li>
+<li>A tool such as Node.js or PHP is missing: install it.</li>
+<li>There is no .env file: make one from the example in the project.</li>
+</ul>
+<p>The whole output is always there too, with its colours, and you can copy it.</p>
+</section>
+    <section id="ports"><h2>Free a port</h2>
+<p><strong>Ports</strong> shows what is listening on your computer: your projects first, then other development tools. That includes servers left behind by a closed terminal or an AI agent.</p>
+<p>Find the port and press <strong>Stop</strong>. If it belongs to something other than a development tool, DevDeck asks you first.</p>
+</section>
+    <section id="phone"><h2>Connect a phone</h2>
+<p>Open <strong>Phone</strong> in DevDeck and turn it on. Scan the code with the phone's camera. It opens in the browser, with nothing to install, as long as both are on the same Wi-Fi.</p>
+<p>In the Android app, choose <strong>Connect with a code</strong> and type the address and the code shown there.</p>
+<p>To use it away from home, turn on <strong>Reach it from anywhere</strong>. This uses a small free program from Cloudflare, which DevDeck offers to install. Sign in with the same free account on the computer and in the Android app, and the phone finds the computer by itself.</p>
+<p>A connected phone can start and stop programs on your computer, so only share the code with people you trust. <strong>Disconnect all</strong> signs out every phone at once.</p>
+</section>
+    <section id="share"><h2>Share a running project</h2>
+<p>Open a running project's menu and choose <strong>Give someone a link to this page</strong>. Anyone with the link can see the page for as long as the project runs and you keep sharing it. They see only that project, never DevDeck itself.</p>
+</section>
+    <section id="keys"><h2>Keyboard</h2>
+<dl class="keys">
+<div><dt><kbd>Ctrl</kbd> <kbd>K</kbd></dt><dd>Search projects and commands</dd></div>
+<div><dt><kbd>Enter</kbd></dt><dd>Open the project you found</dd></div>
+<div><dt><kbd>Ctrl</kbd> <kbd>Enter</kbd></dt><dd>Start or stop it from the search</dd></div>
+<div><dt><kbd>Alt</kbd> <kbd>←</kbd></dt><dd>Go back</dd></div>
+<div><dt><kbd>Ctrl</kbd> <kbd>,</kbd></dt><dd>Settings</dd></div>
+<div><dt><kbd>F5</kbd></dt><dd>Look for new projects</dd></div>
+</dl>
+<p>On a Mac, use <kbd>⌘</kbd> in place of <kbd>Ctrl</kbd>.</p>
+</section>
+    <section id="closing"><h2>Closing the window</h2>
+<p>When you close the window, your projects keep running and DevDeck waits in the tray. To stop everything, right-click its icon and choose <strong>Quit</strong>. If you want closing to quit instead, turn off <strong>Keep running when the window is closed</strong> in Settings.</p>
+<p>The next time you open DevDeck, it offers to start what was running before.</p>
+</section>
+    <section id="more"><h2>Get more help</h2>
+<p>Write to <a href="mailto:upendra.dasanayaka.dev@gmail.com">upendra.dasanayaka.dev@gmail.com</a>, or <a href="https://github.com/KING-UPE/DevDeck/issues">report a problem on GitHub</a>. Say what you pressed, and include the output if there is any.</p>
+</section>
+  </div>
+</div>
+</main>
+<footer class="foot">
+  <div class="wrap foot-row">
+    <p>Designed and built by <a href="https://upendradasanayaka.com/" rel="author">Upendra Dasanayaka</a>.<br>Open source under the MIT licence. © 2026</p>
+    <nav aria-label="More">
+      <a href="/DevDeck/download.html">Download</a>
+      <a href="/DevDeck/help.html">Help</a>
+      <a href="https://github.com/KING-UPE/DevDeck">Source code</a>
+      <a href="https://github.com/KING-UPE/DevDeck/releases">Releases</a>
+      <a href="https://github.com/KING-UPE/DevDeck/issues">Report a problem</a>
+    </nav>
+  </div>
+</footer>
 </body>
 </html>

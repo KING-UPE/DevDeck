@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Bump when the schema changes and add a matching arm in [`migrate`].
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 pub struct Db {
     conn: Connection,
@@ -34,6 +34,12 @@ pub struct Project {
     /// Script name to command, as the scanner found them.
     #[serde(default)]
     pub scripts: std::collections::HashMap<String, String>,
+    /// What Start runs, when the user has chosen. `None` lets DevDeck decide.
+    #[serde(default)]
+    pub start_scripts: Option<Vec<String>>,
+    /// Unix seconds, 0 when it was never started from here.
+    #[serde(default)]
+    pub last_started: i64,
 }
 
 /// The shape the frontend sends when handing over its localStorage contents.
@@ -56,11 +62,39 @@ fn parse_scripts(raw: Option<String>) -> std::collections::HashMap<String, Strin
     raw.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
+/// Where everything DevDeck remembers is kept.
+///
+/// `DEVDECK_DATA_DIR` points a development build at its own copy, so trying
+/// something out cannot touch the projects of the installed app.
 fn db_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("DEVDECK_DATA_DIR").map(PathBuf::from) {
+        std::fs::create_dir_all(&dir).ok()?;
+        return Some(dir.join("devdeck.db"));
+    }
     let dirs = directories::ProjectDirs::from("com", "upendradasanayaka", "devdeck")?;
     let dir = dirs.config_dir().to_path_buf();
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir.join("devdeck.db"))
+}
+
+const PROJECT_COLUMNS: &str =
+    "path, custom_name, hidden, pinned, visibility, project_type, scripts, start_scripts, last_started";
+
+fn read_project(r: &rusqlite::Row) -> rusqlite::Result<Project> {
+    Ok(Project {
+        path: r.get(0)?,
+        custom_name: r.get(1)?,
+        hidden: r.get::<_, i64>(2)? != 0,
+        pinned: r.get::<_, i64>(3)? != 0,
+        visibility: r.get(4)?,
+        project_type: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+        scripts: parse_scripts(r.get::<_, Option<String>>(6)?),
+        start_scripts: r
+            .get::<_, Option<String>>(7)?
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .filter(|l| !l.is_empty()),
+        last_started: r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+    })
 }
 
 impl Db {
@@ -154,6 +188,13 @@ impl Db {
                 .execute("ALTER TABLE projects ADD COLUMN scripts TEXT", []);
         }
 
+        if current < 3 {
+            let _ = self.conn.execute("ALTER TABLE projects ADD COLUMN start_scripts TEXT", []);
+            let _ = self
+                .conn
+                .execute("ALTER TABLE projects ADD COLUMN last_started INTEGER NOT NULL DEFAULT 0", []);
+        }
+
         self.conn
             .pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(|e| e.to_string())?;
@@ -192,44 +233,18 @@ impl Db {
     pub fn projects(&self) -> Result<Vec<Project>, String> {
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT path, custom_name, hidden, pinned, visibility, project_type, scripts
-                 FROM projects",
-            )
+            .prepare(&format!("SELECT {PROJECT_COLUMNS} FROM projects"))
             .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(Project {
-                    path: r.get(0)?,
-                    custom_name: r.get(1)?,
-                    hidden: r.get::<_, i64>(2)? != 0,
-                    pinned: r.get::<_, i64>(3)? != 0,
-                    visibility: r.get(4)?,
-                    project_type: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                    scripts: parse_scripts(r.get::<_, Option<String>>(6)?),
-                })
-            })
-            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], read_project).map_err(|e| e.to_string())?;
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
     pub fn project(&self, path: &str) -> Result<Option<Project>, String> {
         self.conn
             .query_row(
-                "SELECT path, custom_name, hidden, pinned, visibility, project_type, scripts
-                 FROM projects WHERE path = ?1",
+                &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE path = ?1"),
                 params![path],
-                |r| {
-                    Ok(Project {
-                        path: r.get(0)?,
-                        custom_name: r.get(1)?,
-                        hidden: r.get::<_, i64>(2)? != 0,
-                        pinned: r.get::<_, i64>(3)? != 0,
-                        visibility: r.get(4)?,
-                        project_type: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                        scripts: parse_scripts(r.get::<_, Option<String>>(6)?),
-                    })
-                },
+                read_project,
             )
             .optional()
             .map_err(|e| e.to_string())
@@ -267,6 +282,16 @@ impl Db {
         self.set_project_field(path, "visibility", &visibility)
     }
 
+    /// Choose what Start runs. An empty list hands the choice back.
+    pub fn set_start_scripts(&self, path: &str, scripts: &[String]) -> Result<(), String> {
+        let json = (!scripts.is_empty()).then(|| serde_json::to_string(scripts).unwrap_or_default());
+        self.set_project_field(path, "start_scripts", &json)
+    }
+
+    pub fn set_last_started(&self, path: &str, when: i64) -> Result<(), String> {
+        self.set_project_field(path, "last_started", &when)
+    }
+
     pub fn visibility_of(&self, path: &str) -> String {
         self.project(path)
             .ok()
@@ -276,14 +301,27 @@ impl Db {
     }
 
 
-    /// Record what a scan found, without disturbing the user's own settings.
+    /// Record what a scan of `root` found, without disturbing the user's own
+    /// settings.
     ///
-    /// Hidden, pinned, custom name and visibility are deliberately untouched:
-    /// a rescan describes what is on disk, not what the user decided about it.
-    pub fn save_scanned(&mut self, found: &[(String, String, std::collections::HashMap<String, String>)]) -> Result<usize, String> {
+    /// A project that used to be under `root` and was not found again loses its
+    /// scripts, which takes it off every list. Its row stays, so a name or a
+    /// pin is still there if the folder comes back.
+    pub fn save_scanned(&mut self, root: &str, found: &[crate::scan::Found]) -> Result<(), String> {
+        let known: Vec<String> = self
+            .projects()?
+            .into_iter()
+            .map(|p| p.path)
+            .filter(|p| crate::catalog::contains(root, p))
+            .filter(|p| !found.iter().any(|f| f.path == *p))
+            .collect();
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-        for (path, kind, scripts) in found {
-            let json = serde_json::to_string(scripts).unwrap_or_else(|_| "{}".into());
+        for path in &known {
+            tx.execute("UPDATE projects SET scripts = NULL WHERE path = ?1", params![path])
+                .map_err(|e| e.to_string())?;
+        }
+        for f in found {
+            let json = serde_json::to_string(&f.scripts).unwrap_or_else(|_| "{}".into());
             tx.execute(
                 "INSERT INTO projects(path, project_type, scripts, last_seen)
                  VALUES (?1, ?2, ?3, strftime('%s','now'))
@@ -291,12 +329,11 @@ impl Db {
                      project_type = excluded.project_type,
                      scripts      = excluded.scripts,
                      last_seen    = excluded.last_seen",
-                params![path, kind, json],
+                params![f.path, f.kind, json],
             )
             .map_err(|e| e.to_string())?;
         }
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(found.len())
+        tx.commit().map_err(|e| e.to_string())
     }
 
     // ------------------------------------------------------------ settings
@@ -332,6 +369,7 @@ impl Db {
             .flatten()
     }
 
+    #[cfg(test)]
     pub fn set_account(&self, username: &str, password_hash: &str) -> Result<(), String> {
         self.conn
             .execute(
@@ -359,6 +397,18 @@ impl Db {
             .unwrap_or(false)
     }
 
+    pub fn remove_session(&self, token: &str) -> Result<(), String> {
+        self.conn
+            .execute("DELETE FROM sessions WHERE token = ?1", params![token])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// How many phones are connected.
+    pub fn session_count(&self) -> i64 {
+        self.conn.query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0)).unwrap_or(0)
+    }
+
     pub fn clear_sessions(&self) -> Result<(), String> {
         self.conn
             .execute("DELETE FROM sessions", [])
@@ -366,124 +416,6 @@ impl Db {
         Ok(())
     }
 
-
-    // ------------------------------------------------------- frontend bridge
-
-    /// Return every stored value keyed the way the frontend already expects.
-    ///
-    /// Values are JSON strings so existing `JSON.parse` call sites are
-    /// untouched; only the source of the string changes.
-    pub fn load_legacy_shape(&self) -> std::collections::HashMap<String, String> {
-        use std::collections::HashMap;
-        let mut out = HashMap::new();
-        let projects = self.projects().unwrap_or_default();
-
-        out.insert(
-            "workspaces".into(),
-            serde_json::to_string(&self.workspaces().unwrap_or_default()).unwrap_or("[]".into()),
-        );
-        out.insert(
-            "knownProjects".into(),
-            serde_json::to_string(&projects.iter().map(|p| &p.path).collect::<Vec<_>>())
-                .unwrap_or("[]".into()),
-        );
-        out.insert(
-            "hiddenProjects".into(),
-            serde_json::to_string(
-                &projects.iter().filter(|p| p.hidden).map(|p| &p.path).collect::<Vec<_>>(),
-            )
-            .unwrap_or("[]".into()),
-        );
-        out.insert(
-            "pinnedProjects".into(),
-            serde_json::to_string(
-                &projects.iter().filter(|p| p.pinned).map(|p| &p.path).collect::<Vec<_>>(),
-            )
-            .unwrap_or("[]".into()),
-        );
-        let names: std::collections::HashMap<&String, &String> = projects
-            .iter()
-            .filter_map(|p| p.custom_name.as_ref().map(|n| (&p.path, n)))
-            .collect();
-        out.insert(
-            "customProjectNames".into(),
-            serde_json::to_string(&names).unwrap_or("{}".into()),
-        );
-
-        if let Some(v) = self.setting("defaultIde") {
-            out.insert("defaultIde".into(), v);
-        }
-        if let Some(v) = self.setting("tourCompleted") {
-            out.insert("tourCompleted".into(), v);
-        }
-        out
-    }
-
-    /// Write one frontend key back to the right table.
-    ///
-    /// `value` arrives as the same JSON string the frontend used to hand to
-    /// localStorage, so call sites need no reshaping.
-    pub fn save_legacy_key(&mut self, key: &str, value: &str) -> Result<(), String> {
-        match key {
-            "workspaces" => {
-                let list: Vec<String> = serde_json::from_str(value).map_err(|e| e.to_string())?;
-                let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-                tx.execute("DELETE FROM workspaces", []).map_err(|e| e.to_string())?;
-                for w in &list {
-                    tx.execute("INSERT OR IGNORE INTO workspaces(path) VALUES (?1)", params![w])
-                        .map_err(|e| e.to_string())?;
-                }
-                tx.commit().map_err(|e| e.to_string())
-            }
-            "hiddenProjects" | "pinnedProjects" | "knownProjects" => {
-                let list: Vec<String> = serde_json::from_str(value).map_err(|e| e.to_string())?;
-                let column = match key {
-                    "hiddenProjects" => "hidden",
-                    "pinnedProjects" => "pinned",
-                    _ => {
-                        // knownProjects only needs the rows to exist.
-                        for path in &list {
-                            self.conn
-                                .execute("INSERT OR IGNORE INTO projects(path) VALUES (?1)", params![path])
-                                .map_err(|e| e.to_string())?;
-                        }
-                        return Ok(());
-                    }
-                };
-                let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-                tx.execute(&format!("UPDATE projects SET {column} = 0"), [])
-                    .map_err(|e| e.to_string())?;
-                for path in &list {
-                    tx.execute(
-                        &format!(
-                            "INSERT INTO projects(path, {column}) VALUES (?1, 1)
-                             ON CONFLICT(path) DO UPDATE SET {column} = 1"
-                        ),
-                        params![path],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                tx.commit().map_err(|e| e.to_string())
-            }
-            "customProjectNames" => {
-                let map: std::collections::HashMap<String, String> =
-                    serde_json::from_str(value).map_err(|e| e.to_string())?;
-                let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-                tx.execute("UPDATE projects SET custom_name = NULL", [])
-                    .map_err(|e| e.to_string())?;
-                for (path, name) in &map {
-                    tx.execute(
-                        "INSERT INTO projects(path, custom_name) VALUES (?1, ?2)
-                         ON CONFLICT(path) DO UPDATE SET custom_name = excluded.custom_name",
-                        params![path, name],
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                tx.commit().map_err(|e| e.to_string())
-            }
-            other => self.set_setting(other, value),
-        }
-    }
 
     // ----------------------------------------------------------- migration
 
@@ -652,78 +584,48 @@ mod tests {
         assert!(!d.has_session("tok"));
     }
 
-#[test]
-    fn bridge_round_trips_every_frontend_key() {
-        let mut d = db();
-
-        d.save_legacy_key("workspaces", r#"["D:/Projects","D:/Work"]"#).unwrap();
-        d.save_legacy_key("knownProjects", r#"["D:/a","D:/b","D:/c"]"#).unwrap();
-        d.save_legacy_key("hiddenProjects", r#"["D:/b"]"#).unwrap();
-        d.save_legacy_key("pinnedProjects", r#"["D:/a"]"#).unwrap();
-        d.save_legacy_key("customProjectNames", r#"{"D:/a":"Shop"}"#).unwrap();
-        d.save_legacy_key("defaultIde", "cursor").unwrap();
-
-        let out = d.load_legacy_shape();
-        assert_eq!(out["workspaces"], r#"["D:/Projects","D:/Work"]"#);
-        assert_eq!(out["hiddenProjects"], r#"["D:/b"]"#);
-        assert_eq!(out["pinnedProjects"], r#"["D:/a"]"#);
-        assert_eq!(out["customProjectNames"], r#"{"D:/a":"Shop"}"#);
-        assert_eq!(out["defaultIde"], "cursor");
-
-        let known: Vec<String> = serde_json::from_str(&out["knownProjects"]).unwrap();
-        assert_eq!(known.len(), 3, "known projects lost: {known:?}");
+    fn found(path: &str) -> crate::scan::Found {
+        crate::scan::Found {
+            path: path.into(),
+            kind: "Vite".into(),
+            scripts: HashMap::from([("dev".to_string(), "npm run dev".to_string())]),
+        }
     }
 
     #[test]
-    fn unhiding_a_project_actually_clears_the_flag() {
-        // The frontend sends the whole list, so a removal must clear rows that
-        // are no longer in it rather than only setting the ones that are.
+    fn a_rescan_keeps_what_the_user_decided() {
         let mut d = db();
-        d.save_legacy_key("hiddenProjects", r#"["D:/a","D:/b"]"#).unwrap();
-        d.save_legacy_key("hiddenProjects", r#"["D:/a"]"#).unwrap();
+        d.set_pinned("D:/w/a", true).unwrap();
+        d.set_custom_name("D:/w/a", Some("Shop")).unwrap();
+        d.set_start_scripts("D:/w/a", &["dev".into(), "worker".into()]).unwrap();
+        d.save_scanned("D:/w", &[found("D:/w/a")]).unwrap();
 
-        assert!(d.project("D:/a").unwrap().unwrap().hidden);
-        assert!(!d.project("D:/b").unwrap().unwrap().hidden, "D:/b stayed hidden");
+        let p = d.project("D:/w/a").unwrap().unwrap();
+        assert!(p.pinned);
+        assert_eq!(p.custom_name.as_deref(), Some("Shop"));
+        assert_eq!(p.start_scripts.unwrap(), ["dev", "worker"]);
+        assert_eq!(p.scripts["dev"], "npm run dev");
     }
 
     #[test]
-    fn renaming_then_clearing_a_name_removes_it() {
+    fn a_deleted_project_leaves_the_list_but_not_its_neighbours() {
         let mut d = db();
-        d.save_legacy_key("customProjectNames", r#"{"D:/a":"Shop","D:/b":"Api"}"#).unwrap();
-        d.save_legacy_key("customProjectNames", r#"{"D:/a":"Shop"}"#).unwrap();
+        d.save_scanned("D:/w", &[found("D:/w/a"), found("D:/w/b")]).unwrap();
+        d.save_scanned("D:/other", &[found("D:/other/c")]).unwrap();
+        d.set_pinned("D:/w/b", true).unwrap();
 
-        assert_eq!(d.project("D:/a").unwrap().unwrap().custom_name.as_deref(), Some("Shop"));
-        assert_eq!(d.project("D:/b").unwrap().unwrap().custom_name, None);
+        d.save_scanned("D:/w", &[found("D:/w/a")]).unwrap();
+        assert!(d.project("D:/w/b").unwrap().unwrap().scripts.is_empty(), "still offered");
+        assert!(d.project("D:/w/b").unwrap().unwrap().pinned, "forgot the pin");
+        assert!(!d.project("D:/other/c").unwrap().unwrap().scripts.is_empty(), "wrong workspace cleared");
     }
 
     #[test]
-    fn flags_survive_each_other() {
-        // Saving one key must not wipe another's column on the same row.
-        let mut d = db();
-        d.save_legacy_key("pinnedProjects", r#"["D:/a"]"#).unwrap();
-        d.save_legacy_key("customProjectNames", r#"{"D:/a":"Shop"}"#).unwrap();
-        d.save_legacy_key("hiddenProjects", r#"["D:/a"]"#).unwrap();
-
-        let p = d.project("D:/a").unwrap().unwrap();
-        assert!(p.pinned, "pin lost");
-        assert!(p.hidden, "hide lost");
-        assert_eq!(p.custom_name.as_deref(), Some("Shop"), "name lost");
-    }
-
-    #[test]
-    fn removing_a_workspace_from_the_list_deletes_it() {
-        let mut d = db();
-        d.save_legacy_key("workspaces", r#"["D:/a","D:/b"]"#).unwrap();
-        d.save_legacy_key("workspaces", r#"["D:/a"]"#).unwrap();
-        assert_eq!(d.workspaces().unwrap(), vec!["D:/a"]);
-    }
-
-    #[test]
-    fn malformed_json_is_an_error_not_a_wipe() {
-        let mut d = db();
-        d.save_legacy_key("workspaces", r#"["D:/a"]"#).unwrap();
-        assert!(d.save_legacy_key("workspaces", "not json").is_err());
-        assert_eq!(d.workspaces().unwrap(), vec!["D:/a"], "data lost on bad input");
+    fn clearing_the_start_choice_hands_it_back() {
+        let d = db();
+        d.set_start_scripts("D:/a", &["dev".into()]).unwrap();
+        d.set_start_scripts("D:/a", &[]).unwrap();
+        assert!(d.project("D:/a").unwrap().unwrap().start_scripts.is_none());
     }
 
     #[test]

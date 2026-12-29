@@ -1,4 +1,4 @@
-name: "Build DevDeck Remote (Android)"
+name: "Build the Android app"
 
 # Runs on the same tags as the desktop release and attaches the APK to it.
 #
@@ -27,7 +27,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       # Gradle needs a JDK; 17 is what the Android Gradle Plugin expects.
       - name: Set up Java
@@ -71,7 +71,7 @@ jobs:
 
       - name: Generate the Android project
         working-directory: mobile
-        run: npx tauri android init
+        run: npx tauri android init && node prepare-android.mjs
 
       # Only the two ARM targets are built. `i686` and `x86_64` exist for
       # emulators, and including all four put ~110 MB of native library each
@@ -123,7 +123,7 @@ jobs:
             exit 1
           fi
           # A predictable name, so the download page can recognise it.
-          DEST="DevDeck-Remote-${GITHUB_REF_NAME:-dev}.apk"
+          DEST="DevDeck-Android-${GITHUB_REF_NAME:-dev}.apk"
           cp "$APK" "$DEST"
           echo "apk=$DEST" >> $GITHUB_OUTPUT
           ls -lh "$DEST"
@@ -131,7 +131,7 @@ jobs:
       - name: Upload as a build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: devdeck-remote-apk
+          name: devdeck-android-apk
           path: ${{ steps.collect.outputs.apk }}
 
       # Only attach to a release when this run came from a tag.

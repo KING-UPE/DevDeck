@@ -1,9 +1,10 @@
 //! Live reload for projects that have no hot-reload of their own.
 //!
 //! A Vite or Next dev server ships its own HMR client, and the gateway's
-//! WebSocket passthrough is enough to make that work on the phone. A static
-//! HTML folder served by `live-server`, or a PHP project behind `php -S`, has
-//! nothing of the sort: edit a file and the phone keeps showing the old page.
+//! WebSocket passthrough is enough to make that work on the phone. A PHP
+//! project behind `php -S` has nothing of the sort: edit a file and the phone
+//! keeps showing the old page. Nor does a folder of plain pages, which is why
+//! [`crate::website`] uses the same script.
 //!
 //! This watches the project directory and tells the page to reload. The page
 //! learns about it through a script injected into HTML responses, which
@@ -118,7 +119,7 @@ fn is_interesting(path: &Path) -> bool {
 /// Keyed on the script DevDeck generated, so it stays conservative: injecting
 /// into a framework that already has HMR would cause double reloads.
 pub fn needs_injection(script_name: &str) -> bool {
-    matches!(script_name.trim(), "live server" | "php serve")
+    script_name.trim() == "php serve"
 }
 
 /// Insert the reload client into an HTML document.
@@ -187,7 +188,7 @@ mod tests {
 
     #[test]
     fn only_frameworkless_scripts_get_injected() {
-        assert!(needs_injection("live server"));
+        assert!(!needs_injection("live server"), "it reloads its own pages");
         assert!(needs_injection("php serve"));
         // These ship their own HMR; injecting would double-reload.
         for s in ["dev", "start", "cargo run", "docker up", "spring boot"] {
