@@ -5,7 +5,25 @@ export const DEV = {
   portfolio: 'https://upendradasanayaka.com/',
   github: 'https://github.com/KING-UPE',
   linkedin: 'https://www.linkedin.com/in/upendra-dasanayaka/',
+  // Every profile that is the same person, so search engines join them up.
+  profiles: [
+    'https://github.com/KING-UPE',
+    'https://www.linkedin.com/in/upendra-dasanayaka/',
+    'https://x.com/Upe_Dasanayaka',
+    'https://tryhackme.com/p/KINGUPE',
+    'https://www.youtube.com/@upendra_dasanayaka',
+    'https://web.facebook.com/UpendraDasanayak/',
+    'https://www.instagram.com/upendra_dasanayaka/',
+    'https://dev.to/kingupe',
+    'https://www.crunchbase.com/person/upendra-dasanayaka',
+    'https://www.wikidata.org/wiki/Q141201395',
+  ],
 };
+
+// The person is one entity across every site he owns, so the id is the
+// portfolio's rather than this one's. Pointing both here and there at the
+// same id is what lets a search engine treat them as one person.
+export const PERSON = 'https://upendradasanayaka.com/#person';
 export const REPO = 'https://github.com/KING-UPE/DevDeck';
 
 export const esc = (s) => s.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
@@ -33,7 +51,7 @@ const links = (BASE) => [
 
 const person = (SITE) => ({
   '@type': 'Person',
-  '@id': `${SITE}#upendra`,
+  '@id': PERSON,
   name: DEV.name,
   alternateName: DEV.handle,
   jobTitle: 'Software Engineer',
@@ -42,7 +60,7 @@ const person = (SITE) => ({
   image: `${SITE}assets/img/upendra-dasanayaka-720.webp`,
   email: `mailto:${EMAIL}`,
   nationality: { '@type': 'Country', name: 'Sri Lanka' },
-  sameAs: [DEV.portfolio, DEV.github, DEV.linkedin],
+  sameAs: DEV.profiles,
 });
 
 export const appData = ({ SITE, release }) => ({
@@ -71,7 +89,7 @@ export const appData = ({ SITE, release }) => ({
     'Lists commits and files that exist only on this computer',
   ],
   offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD', availability: 'https://schema.org/InStock' },
-  author: { '@id': `${SITE}#upendra` },
+  author: { '@id': PERSON },
   codeRepository: REPO,
 });
 
@@ -81,10 +99,10 @@ const structured = (page, ctx) => {
   return {
     '@context': 'https://schema.org',
     '@graph': [
-      { '@type': page.type || 'WebPage', '@id': `${url}#page`, url, name: page.title, description: page.description, inLanguage: 'en', isPartOf: { '@id': `${SITE}#website` }, about: { '@id': `${SITE}#app` }, author: { '@id': `${SITE}#upendra` } },
+      { '@type': page.type || 'WebPage', '@id': `${url}#page`, url, name: page.title, description: page.description, inLanguage: 'en', isPartOf: { '@id': `${SITE}#website` }, about: { '@id': `${SITE}#app` }, author: { '@id': PERSON } },
       ...(page.data || []),
       appData(ctx),
-      { '@type': 'WebSite', '@id': `${SITE}#website`, name: 'DevDeck', url: SITE, inLanguage: 'en', description: 'The website of DevDeck, a free app that starts the projects on your computer.', publisher: { '@id': `${SITE}#upendra` } },
+      { '@type': 'WebSite', '@id': `${SITE}#website`, name: 'DevDeck', url: SITE, inLanguage: 'en', description: 'The website of DevDeck, a free app that starts the projects on your computer.', publisher: { '@id': PERSON } },
       person(SITE),
     ],
   };
