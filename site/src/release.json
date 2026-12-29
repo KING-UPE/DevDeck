@@ -1,13 +1,13 @@
 {
-  "version": "1.1.2",
-  "date": "2026-10-01",
+  "version": "2.0.0",
+  "date": "2026-12-29",
   "files": {
-    "exe": ["DevDeck_1.1.2_x64-setup.exe", 5030016],
-    "msi": ["DevDeck_1.1.2_x64_en-US.msi", 7151616],
-    "dmg": ["DevDeck_1.1.2_aarch64.dmg", 7875554],
-    "AppImage": ["DevDeck_1.1.2_amd64.AppImage", 86956536],
-    "deb": ["DevDeck_1.1.2_amd64.deb", 9252420],
-    "rpm": ["DevDeck-1.1.2-1.x86_64.rpm", 9253123],
-    "apk": ["DevDeck-Remote-v1.1.2.apk", 44710692]
+    "exe": ["DevDeck_2.0.0_x64-setup.exe", 5544102],
+    "msi": ["DevDeck_2.0.0_x64_en-US.msi", 7938048],
+    "dmg": ["DevDeck_2.0.0_aarch64.dmg", 8771504],
+    "AppImage": ["DevDeck_2.0.0_amd64.AppImage", 88021496],
+    "deb": ["DevDeck_2.0.0_amd64.deb", 10441968],
+    "rpm": ["DevDeck-2.0.0-1.x86_64.rpm", 10444029],
+    "apk": ["DevDeck-Android-v2.0.0.apk", 45581467]
   }
 }

@@ -333,8 +333,14 @@ mod tests {
 
     #[test]
     fn a_missing_tool_is_offered_for_install() {
+        // The one-click install is winget's, so only Windows gets the button.
+        // Every platform still names the tool rather than echoing the shell.
         let d = run("'php' is not recognized as an internal or external command,");
-        assert_eq!(d.fix, Some(Fix::InstallTool { tool: "php".into() }));
+        assert_eq!(d.title, "PHP is not installed on this computer");
+        let offered = if cfg!(windows) { Some(Fix::InstallTool { tool: "php".into() }) } else { None };
+        assert_eq!(d.fix, offered);
+
+        // pnpm comes from npm, which is there whatever the platform.
         let d = run("'pnpm' is not recognized as an internal or external command,");
         assert_eq!(d.fix, Some(Fix::RunFirst { command: "npm install -g pnpm".into() }));
     }
