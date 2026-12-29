@@ -14,7 +14,17 @@ const SITE = 'https://king-upe.github.io/DevDeck/';
 const BASE = new URL(SITE).pathname;
 
 // Assets carry a short hash in the address, so a changed file is a new file.
-const asset = (file) => `${BASE}assets/${file}?v=${crypto.createHash('sha256').update(fs.readFileSync(path.join(src, 'assets', file))).digest('hex').slice(0, 8)}`;
+//
+// Text is hashed with its line endings normalised. Git hands a Windows
+// checkout CRLF where the repository and the Linux runner have LF, so hashing
+// the bytes as they sit on disk built two different pages from one source,
+// and the workflow's `git diff --exit-code -- docs` caught the mismatch.
+const TEXT = /\.(css|js|mjs|json|svg|txt|xml|html)$/;
+const hashable = (file) => {
+  const bytes = fs.readFileSync(path.join(src, 'assets', file));
+  return TEXT.test(file) ? Buffer.from(bytes.toString('utf8').replaceAll('\r\n', '\n')) : bytes;
+};
+const asset = (file) => `${BASE}assets/${file}?v=${crypto.createHash('sha256').update(hashable(file)).digest('hex').slice(0, 8)}`;
 
 /** Width and height of a WebP file, read from its header. */
 const sizeOf = (file) => {
